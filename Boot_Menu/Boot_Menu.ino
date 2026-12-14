@@ -1,5 +1,4 @@
 #include <LovyanGFX.hpp>
-#include <PsxControllerBitBang.h>
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 
@@ -45,7 +44,79 @@ public:
 };
 
 LGFX tft;
-PsxControllerBitBang<17, 16, 15, 18> psx;
+
+// Direct Retro-Go-style PSX/PS2 SPI reader (wired PS1 + 2.4GHz wireless receivers)
+const byte PIN_PSX_DAT = 15; // DI (10k pull-up to 3.3V)
+const byte PIN_PSX_CMD = 16; // DO
+const byte PIN_PSX_ATT = 17; // CS1
+const byte PIN_PSX_CLK = 18; // CLK
+
+uint8_t psxData[9];
+uint16_t btnCurr = 0;
+uint16_t btnPrev = 0;
+bool psxConnected = false;
+
+void psxInit() {
+  pinMode(PIN_PSX_DAT, INPUT_PULLUP);
+  pinMode(PIN_PSX_CMD, OUTPUT);
+  pinMode(PIN_PSX_ATT, OUTPUT);
+  pinMode(PIN_PSX_CLK, OUTPUT);
+  digitalWrite(PIN_PSX_ATT, HIGH);
+  digitalWrite(PIN_PSX_CLK, HIGH);
+  digitalWrite(PIN_PSX_CMD, HIGH);
+}
+
+byte psxTransfer(byte outByte) {
+  byte inByte = 0;
+  for (int i = 0; i < 8; i++) {
+    digitalWrite(PIN_PSX_CMD, (outByte & (1 << i)) ? HIGH : LOW);
+    digitalWrite(PIN_PSX_CLK, LOW);
+    delayMicroseconds(12);
+    if (digitalRead(PIN_PSX_DAT)) inByte |= (1 << i);
+    digitalWrite(PIN_PSX_CLK, HIGH);
+    delayMicroseconds(12);
+  }
+  delayMicroseconds(20);
+  return inByte;
+}
+
+bool psxPoll() {
+  btnPrev = btnCurr;
+  digitalWrite(PIN_PSX_ATT, LOW);
+  delayMicroseconds(20);
+  psxData[0] = psxTransfer(0x01);
+  psxData[1] = psxTransfer(0x42);
+  psxData[2] = psxTransfer(0x00);
+  psxData[3] = psxTransfer(0x00);
+  psxData[4] = psxTransfer(0x00);
+  if ((psxData[1] & 0xF0) == 0x70) {
+    for (int i = 5; i < 9; i++) psxData[i] = psxTransfer(0x00);
+  } else {
+    psxData[5] = psxData[6] = psxData[7] = psxData[8] = 128;
+  }
+  digitalWrite(PIN_PSX_ATT, HIGH);
+
+  if (psxData[2] == 0x5A) {
+    // Active-low buttons inverted to active-high 16-bit mask
+    btnCurr = ~((uint16_t)psxData[3] | ((uint16_t)psxData[4] << 8));
+    return true;
+  }
+  btnCurr = 0;
+  return false;
+}
+
+// Standard PSX button bitmasks
+#define PSX_SELECT   (1 << 0)
+#define PSX_START    (1 << 3)
+#define PSX_UP       (1 << 4)
+#define PSX_RIGHT    (1 << 5)
+#define PSX_DOWN     (1 << 6)
+#define PSX_LEFT     (1 << 7)
+#define PSX_CROSS    (1 << 14)
+
+bool btnJustPressed(uint16_t mask) {
+  return (btnCurr & mask) && !(btnPrev & mask);
+}
 
 struct BootEntry {
   char title[36];
@@ -55,7 +126,6 @@ struct BootEntry {
 BootEntry entries[10];
 int numEntries = 0;
 int selected = 0;
-bool psxConnected = false;
 
 void scanPartitions() {
   numEntries = 0;
@@ -129,7 +199,7 @@ void drawStatus() {
   tft.setTextSize(1);
   tft.setTextColor(psxConnected ? TFT_GREEN : TFT_ORANGE, TFT_BLACK);
   tft.setCursor(20, 204);
-  tft.print(psxConnected ? "PS1 Pad: CONNECTED" : "PS1 Pad: Waiting...");
+  tft.print(psxConnected ? "PS1/Wireless Pad: CONNECTED" : "PS1/Wireless Pad: Waiting...");
 
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   tft.setCursor(20, 220);
@@ -165,7 +235,8 @@ void setup() {
   tft.setRotation(3);
   tft.setBrightness(220);
 
-  psxConnected = psx.begin();
+  psxInit();
+  psxConnected = psxPoll();
   scanPartitions();
   drawMenu();
 }
@@ -173,20 +244,20 @@ void setup() {
 void loop() {
   static unsigned long lastStickMove = 0;
 
-  bool nowConnected = psx.read();
+  bool nowConnected = psxPoll();
   if (nowConnected != psxConnected) {
     psxConnected = nowConnected;
     drawStatus();
   }
 
   if (psxConnected && numEntries > 0) {
-    bool moveDown = psx.buttonJustPressed(PSB_PAD_DOWN);
-    bool moveUp   = psx.buttonJustPressed(PSB_PAD_UP);
+    bool moveDown = btnJustPressed(PSX_DOWN);
+    bool moveUp   = btnJustPressed(PSX_UP);
 
-    byte lx, ly;
-    if (psx.getLeftAnalog(lx, ly) && (millis() - lastStickMove > 220)) {
-      if (ly > 200) { moveDown = true; lastStickMove = millis(); }
-      else if (ly < 55) { moveUp = true; lastStickMove = millis(); }
+    // Left Analog Stick Y-axis is psxData[8]
+    if ((millis() - lastStickMove > 220)) {
+      if (psxData[8] > 200) { moveDown = true; lastStickMove = millis(); }
+      else if (psxData[8] < 55) { moveUp = true; lastStickMove = millis(); }
     }
 
     if (moveDown) {
@@ -195,7 +266,7 @@ void loop() {
     } else if (moveUp) {
       selected = (selected - 1 + numEntries) % numEntries;
       drawMenu();
-    } else if (psx.buttonJustPressed(PSB_CROSS) || psx.buttonJustPressed(PSB_START)) {
+    } else if (btnJustPressed(PSX_CROSS) || btnJustPressed(PSX_START)) {
       bootSlot(selected);
     }
   }

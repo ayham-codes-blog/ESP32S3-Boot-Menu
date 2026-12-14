@@ -52,7 +52,7 @@ struct BootEntry {
   const esp_partition_t* part;
 };
 
-BootEntry entries[12];
+BootEntry entries[10];
 int numEntries = 0;
 int selected = 0;
 bool psxConnected = false;
@@ -62,20 +62,37 @@ void scanPartitions() {
   esp_partition_iterator_t it = esp_partition_find(
       ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
 
-  while (it != NULL && numEntries < 12) {
+  while (it != NULL && numEntries < 10) {
     const esp_partition_t* p = esp_partition_get(it);
-    if (p->address != 0x10000) {
+    bool isSubCore = (strcmp(p->label, "retro-core") == 0 ||
+                      strcmp(p->label, "prboom-go") == 0 ||
+                      strcmp(p->label, "gwenesis") == 0 ||
+                      strcmp(p->label, "fmsx") == 0);
+
+    if (p->address != 0x10000 && !isSubCore) {
       uint8_t magic = 0;
       esp_partition_read(p, 0, &magic, 1);
-      if (strcmp(p->label, "ext-app") == 0) {
-        snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
-                 "PS1 BLE Pad (0x%lX)", (unsigned long)p->address);
-      } else {
-        snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
-                 "%s 0x%lX [%02X]", p->label, (unsigned long)p->address, magic);
+      if (magic == 0xE9) {
+        if (p->address == 0x4C0000 || strcmp(p->label, "launcher") == 0) {
+          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+                   "1. Retro-Go Console");
+          entries[numEntries].part = p;
+          if (numEntries > 0) {
+            BootEntry tmp = entries[0];
+            entries[0] = entries[numEntries];
+            entries[numEntries] = tmp;
+          }
+        } else if (p->address == 0x5C0000 || strcmp(p->label, "ext-app") == 0) {
+          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+                   "2. PS1 BLE Controller");
+          entries[numEntries].part = p;
+        } else {
+          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+                   "%d. %s (0x%lX)", numEntries + 1, p->label, (unsigned long)p->address);
+          entries[numEntries].part = p;
+        }
+        numEntries++;
       }
-      entries[numEntries].part = p;
-      numEntries++;
     }
     it = esp_partition_next(it);
   }
@@ -108,14 +125,14 @@ void bootSlot(int idx) {
 }
 
 void drawStatus() {
-  tft.fillRect(16, 206, 290, 34, TFT_BLACK);
+  tft.fillRect(16, 202, 290, 36, TFT_BLACK);
   tft.setTextSize(1);
   tft.setTextColor(psxConnected ? TFT_GREEN : TFT_ORANGE, TFT_BLACK);
-  tft.setCursor(20, 208);
+  tft.setCursor(20, 204);
   tft.print(psxConnected ? "PS1 Pad: CONNECTED" : "PS1 Pad: Waiting...");
 
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  tft.setCursor(20, 222);
+  tft.setCursor(20, 220);
   tft.print("D-Pad / Stick: Select  |  X / Start: Boot");
 }
 
@@ -123,20 +140,20 @@ void drawMenu() {
   tft.fillScreen(TFT_BLACK);
   tft.setTextSize(2);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setCursor(20, 10);
+  tft.setCursor(20, 14);
   tft.println("ESP32-S3 BOOT MENU");
-  tft.drawFastHLine(20, 32, 280, TFT_DARKGREY);
+  tft.drawFastHLine(20, 38, 280, TFT_DARKGREY);
 
-  int maxShow = numEntries > 7 ? 7 : numEntries;
+  int maxShow = numEntries > 5 ? 5 : numEntries;
   for (int i = 0; i < maxShow; i++) {
-    int y = 38 + (i * 23);
+    int y = 48 + (i * 30);
     if (i == selected) {
-      tft.fillRoundRect(16, y - 2, 288, 20, 4, TFT_NAVY);
+      tft.fillRoundRect(16, y - 4, 288, 24, 5, TFT_NAVY);
       tft.setTextColor(TFT_YELLOW, TFT_NAVY);
     } else {
       tft.setTextColor(TFT_WHITE, TFT_BLACK);
     }
-    tft.setCursor(22, y);
+    tft.setCursor(24, y);
     tft.println(entries[i].title);
   }
 

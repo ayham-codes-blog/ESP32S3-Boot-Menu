@@ -69,7 +69,6 @@ void scanPartitions() {
                       strcmp(p->label, "gwenesis") == 0 ||
                       strcmp(p->label, "fmsx") == 0);
 
-    // Skip Boot Menu itself (0x4C0000) and Retro-Go sub-cores
     if (p->address != 0x4C0000 && !isSubCore) {
       uint8_t magic = 0;
       esp_partition_read(p, 0, &magic, 1);

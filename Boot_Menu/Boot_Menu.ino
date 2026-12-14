@@ -48,15 +48,13 @@ LGFX tft;
 PsxControllerBitBang<17, 16, 15, 18> psx;
 
 struct BootEntry {
-  char title[32];
+  char title[36];
   const esp_partition_t* part;
 };
 
-BootEntry entries[8];
+BootEntry entries[10];
 int numEntries = 0;
 int selected = 0;
-unsigned long startTime;
-bool userMoved = false;
 bool psxConnected = false;
 
 void scanPartitions() {
@@ -64,20 +62,39 @@ void scanPartitions() {
   esp_partition_iterator_t it = esp_partition_find(
       ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
 
-  while (it != NULL && numEntries < 8) {
+  while (it != NULL && numEntries < 10) {
     const esp_partition_t* p = esp_partition_get(it);
-    if (p->address == 0x4C0000) {
-      snprintf(entries[numEntries].title, sizeof(entries[numEntries].title), "1. Retro-Go Console");
-      entries[numEntries].part = p;
-      numEntries++;
-    } else if (p->address == 0x5C0000) {
-      snprintf(entries[numEntries].title, sizeof(entries[numEntries].title), "2. PS1 BLE Controller");
-      entries[numEntries].part = p;
-      numEntries++;
-    } else if (p->address == 0x740000) {
-      snprintf(entries[numEntries].title, sizeof(entries[numEntries].title), "3. Extra App Slot");
-      entries[numEntries].part = p;
-      numEntries++;
+    // Skip Boot Menu itself (0x10000) and Retro-Go internal emulator cores
+    bool isSubCore = (strcmp(p->label, "retro-core") == 0 ||
+                      strcmp(p->label, "prboom-go") == 0 ||
+                      strcmp(p->label, "gwenesis") == 0 ||
+                      strcmp(p->label, "fmsx") == 0);
+
+    if (p->address != 0x10000 && !isSubCore) {
+      esp_app_desc_t desc;
+      // Only show slots that actually contain valid flashed firmware
+      if (esp_ota_get_partition_description(p, &desc) == ESP_OK) {
+        if (strcmp(p->label, "launcher") == 0) {
+          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+                   "1. Retro-Go Console");
+          entries[numEntries].part = p;
+          // Keep Retro-Go as the first item (#1)
+          if (numEntries > 0) {
+            BootEntry tmp = entries[0];
+            entries[0] = entries[numEntries];
+            entries[numEntries] = tmp;
+          }
+        } else if (strcmp(p->label, "ext-app") == 0) {
+          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+                   "2. PS1 BLE Controller");
+          entries[numEntries].part = p;
+        } else {
+          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+                   "%s (0x%lX)", p->label, (unsigned long)p->address);
+          entries[numEntries].part = p;
+        }
+        numEntries++;
+      }
     }
     it = esp_partition_next(it);
   }
@@ -95,7 +112,7 @@ void bootSlot(int idx) {
   tft.printf("Booting %s", part->label);
   tft.setCursor(20, 125);
   tft.printf("Addr: 0x%lX", (unsigned long)part->address);
-  delay(350);
+  delay(300);
 
   esp_err_t err = esp_ota_set_boot_partition(part);
   if (err == ESP_OK) {
@@ -109,34 +126,31 @@ void bootSlot(int idx) {
   }
 }
 
-void drawStatus(int rem) {
-  tft.fillRect(16, 195, 290, 40, TFT_BLACK);
+void drawStatus() {
+  tft.fillRect(16, 202, 290, 36, TFT_BLACK);
   tft.setTextSize(1);
   tft.setTextColor(psxConnected ? TFT_GREEN : TFT_ORANGE, TFT_BLACK);
-  tft.setCursor(20, 198);
-  tft.print(psxConnected ? "PS1 Pad: CONNECTED (D-Pad/Stick + X)" : "PS1 Pad: Waiting...");
+  tft.setCursor(20, 204);
+  tft.print(psxConnected ? "PS1 Pad: CONNECTED" : "PS1 Pad: Waiting...");
 
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  tft.setCursor(20, 215);
-  if (!userMoved && numEntries > 0) {
-    tft.printf("Auto-booting #1 in %ds...", rem);
-  } else {
-    tft.print("Auto-boot paused.");
-  }
+  tft.setCursor(20, 220);
+  tft.print("D-Pad / Stick: Select  |  X / Start: Boot");
 }
 
 void drawMenu() {
   tft.fillScreen(TFT_BLACK);
   tft.setTextSize(2);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setCursor(20, 18);
+  tft.setCursor(20, 14);
   tft.println("ESP32-S3 BOOT MENU");
-  tft.drawFastHLine(20, 44, 280, TFT_DARKGREY);
+  tft.drawFastHLine(20, 38, 280, TFT_DARKGREY);
 
-  for (int i = 0; i < numEntries; i++) {
-    int y = 60 + (i * 36);
+  int maxShow = numEntries > 5 ? 5 : numEntries;
+  for (int i = 0; i < maxShow; i++) {
+    int y = 48 + (i * 30);
     if (i == selected) {
-      tft.fillRoundRect(16, y - 5, 288, 28, 6, TFT_NAVY);
+      tft.fillRoundRect(16, y - 4, 288, 24, 5, TFT_NAVY);
       tft.setTextColor(TFT_YELLOW, TFT_NAVY);
     } else {
       tft.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -145,7 +159,7 @@ void drawMenu() {
     tft.println(entries[i].title);
   }
 
-  drawStatus(4);
+  drawStatus();
 }
 
 void setup() {
@@ -155,28 +169,16 @@ void setup() {
 
   psxConnected = psx.begin();
   scanPartitions();
-  startTime = millis();
   drawMenu();
 }
 
 void loop() {
-  static int lastSec = -1;
   static unsigned long lastStickMove = 0;
 
   bool nowConnected = psx.read();
   if (nowConnected != psxConnected) {
     psxConnected = nowConnected;
-    drawStatus(4 - ((millis() - startTime) / 1000));
-  }
-
-  if (!userMoved && numEntries > 0) {
-    int sec = (millis() - startTime) / 1000;
-    if (sec >= 4) {
-      bootSlot(0);
-    } else if (sec != lastSec) {
-      lastSec = sec;
-      drawStatus(4 - sec);
-    }
+    drawStatus();
   }
 
   if (psxConnected && numEntries > 0) {
@@ -190,11 +192,9 @@ void loop() {
     }
 
     if (moveDown) {
-      userMoved = true;
       selected = (selected + 1) % numEntries;
       drawMenu();
     } else if (moveUp) {
-      userMoved = true;
       selected = (selected - 1 + numEntries) % numEntries;
       drawMenu();
     } else if (psx.buttonJustPressed(PSB_CROSS) || psx.buttonJustPressed(PSB_START)) {

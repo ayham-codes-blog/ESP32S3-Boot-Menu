@@ -69,11 +69,12 @@ void scanPartitions() {
                       strcmp(p->label, "gwenesis") == 0 ||
                       strcmp(p->label, "fmsx") == 0);
 
-    if (p->address != 0x10000 && !isSubCore) {
+    // Skip Boot Menu itself (0x4C0000) and Retro-Go sub-cores
+    if (p->address != 0x4C0000 && !isSubCore) {
       uint8_t magic = 0;
       esp_partition_read(p, 0, &magic, 1);
       if (magic == 0xE9) {
-        if (p->address == 0x4C0000 || strcmp(p->label, "launcher") == 0) {
+        if (p->address == 0x10000) {
           snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
                    "1. Retro-Go Console");
           entries[numEntries].part = p;

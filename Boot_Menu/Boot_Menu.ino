@@ -59,40 +59,42 @@ bool psxConnected = false;
 
 void scanPartitions() {
   numEntries = 0;
+
+  // 1. Always add Retro-Go launcher first (no Arduino app_desc check needed!)
+  const esp_partition_t* rg = esp_partition_find_first(
+      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "launcher");
+  if (rg != NULL && rg->address != 0x10000) {
+    snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+             "1. Retro-Go Console");
+    entries[numEntries].part = rg;
+    numEntries++;
+  }
+
+  // 2. Scan remaining app partitions (skipping 0x10000, launcher, and Retro-Go sub-cores)
   esp_partition_iterator_t it = esp_partition_find(
       ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
 
   while (it != NULL && numEntries < 10) {
     const esp_partition_t* p = esp_partition_get(it);
-    // Skip Boot Menu itself (0x10000) and Retro-Go internal emulator cores
-    bool isSubCore = (strcmp(p->label, "retro-core") == 0 ||
+    bool isSubCore = (strcmp(p->label, "launcher") == 0 ||
+                      strcmp(p->label, "retro-core") == 0 ||
                       strcmp(p->label, "prboom-go") == 0 ||
                       strcmp(p->label, "gwenesis") == 0 ||
                       strcmp(p->label, "fmsx") == 0);
 
     if (p->address != 0x10000 && !isSubCore) {
-      esp_app_desc_t desc;
-      // Only show slots that actually contain valid flashed firmware
-      if (esp_ota_get_partition_description(p, &desc) == ESP_OK) {
-        if (strcmp(p->label, "launcher") == 0) {
-          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
-                   "1. Retro-Go Console");
-          entries[numEntries].part = p;
-          // Keep Retro-Go as the first item (#1)
-          if (numEntries > 0) {
-            BootEntry tmp = entries[0];
-            entries[0] = entries[numEntries];
-            entries[numEntries] = tmp;
-          }
-        } else if (strcmp(p->label, "ext-app") == 0) {
+      // Check first magic byte (0xE9 = valid ESP32 app image) so empty slots stay hidden
+      uint8_t magic = 0;
+      esp_partition_read(p, 0, &magic, 1);
+      if (magic == 0xE9) {
+        if (strcmp(p->label, "ext-app") == 0) {
           snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
                    "2. PS1 BLE Controller");
-          entries[numEntries].part = p;
         } else {
           snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
-                   "%s (0x%lX)", p->label, (unsigned long)p->address);
-          entries[numEntries].part = p;
+                   "%d. %s (0x%lX)", numEntries + 1, p->label, (unsigned long)p->address);
         }
+        entries[numEntries].part = p;
         numEntries++;
       }
     }

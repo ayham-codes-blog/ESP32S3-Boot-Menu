@@ -3,7 +3,6 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 
-// Exact ILI9341 Display Pins from your config.h
 class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ILI9341 _panel;
   lgfx::Bus_SPI       _bus;
@@ -15,17 +14,17 @@ public:
       cfg.spi_host   = SPI2_HOST;
       cfg.spi_mode   = 0;
       cfg.freq_write = 40000000;
-      cfg.pin_sclk   = 48; // RG_GPIO_LCD_CLK
-      cfg.pin_mosi   = 12; // RG_GPIO_LCD_MOSI
-      cfg.pin_miso   = -1; // RG_GPIO_LCD_MISO (NC)
-      cfg.pin_dc     = 47; // RG_GPIO_LCD_DC
+      cfg.pin_sclk   = 48;
+      cfg.pin_mosi   = 12;
+      cfg.pin_miso   = -1;
+      cfg.pin_dc     = 47;
       _bus.config(cfg);
       _panel.setBus(&_bus);
     }
     {
       auto cfg = _panel.config();
-      cfg.pin_cs       = -1; // RG_GPIO_LCD_CS (NC)
-      cfg.pin_rst      = 3;  // RG_GPIO_LCD_RST
+      cfg.pin_cs       = -1;
+      cfg.pin_rst      = 3;
       cfg.panel_width  = 240;
       cfg.panel_height = 320;
       cfg.invert       = false;
@@ -34,7 +33,7 @@ public:
     }
     {
       auto cfg = _light.config();
-      cfg.pin_bl      = 39; // RG_GPIO_LCD_BCKL
+      cfg.pin_bl      = 39;
       cfg.invert      = false;
       cfg.freq        = 44100;
       cfg.pwm_channel = 7;
@@ -46,38 +45,66 @@ public:
 };
 
 LGFX tft;
-
-// Exact PS1 Controller Pins (GPIO 15-18)
 PsxControllerBitBang<17, 16, 15, 18> psx;
 
 struct MenuItem {
   const char* label;
-  esp_partition_subtype_t subtype;
+  const char* partName;
+  esp_partition_subtype_t fallbackSubtype;
 };
 
-// Partition map matching your env.py
 MenuItem items[] = {
-  { "1. Retro-Go Console",   ESP_PARTITION_SUBTYPE_APP_OTA_5 }, // 0x460000
-  { "2. PS1 BLE Controller", ESP_PARTITION_SUBTYPE_APP_OTA_6 }, // 0x560000
-  { "3. Extra App Slot",     ESP_PARTITION_SUBTYPE_APP_OTA_7 }  // 0x6E0000
+  { "1. Retro-Go Console",   "launcher", ESP_PARTITION_SUBTYPE_APP_OTA_5 },
+  { "2. PS1 BLE Controller", "ext-app",  ESP_PARTITION_SUBTYPE_APP_OTA_6 },
+  { "3. Extra App Slot",     "ext-app2", ESP_PARTITION_SUBTYPE_APP_OTA_7 }
 };
 const int NUM_ITEMS = 3;
 int selected = 0;
 unsigned long startTime;
 bool userMoved = false;
 
-void bootPartition(esp_partition_subtype_t subtype) {
+void bootSlot(int idx) {
+  // Look up by partition name first, fallback to OTA subtype
   const esp_partition_t* part = esp_partition_find_first(
-      ESP_PARTITION_TYPE_APP, subtype, NULL);
+      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, items[idx].partName);
+  if (part == NULL) {
+    part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, items[idx].fallbackSubtype, NULL);
+  }
+
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextSize(2);
   if (part != NULL) {
-    tft.fillScreen(TFT_BLACK);
     tft.setTextColor(TFT_GREEN, TFT_BLACK);
-    tft.setTextSize(2);
-    tft.setCursor(40, 110);
-    tft.println("Booting...");
-    delay(150);
-    esp_ota_set_boot_partition(part);
-    esp_restart();
+    tft.setCursor(25, 100);
+    tft.printf("Booting 0x%X...", part->address);
+    delay(300);
+    esp_err_t err = esp_ota_set_boot_partition(part);
+    if (err == ESP_OK) {
+      esp_restart();
+    } else {
+      tft.setTextColor(TFT_RED, TFT_BLACK);
+      tft.setCursor(25, 130);
+      tft.printf("OTA Err: 0x%X", err);
+      delay(3000);
+    }
+  } else {
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+    tft.setCursor(25, 110);
+    tft.println("Partition not found!");
+    delay(3000);
+  }
+}
+
+void drawCountdown(int rem) {
+  tft.fillRect(20, 218, 280, 16, TFT_BLACK);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(20, 220);
+  if (!userMoved) {
+    tft.printf("Auto-booting #1 in %ds...", rem);
+  } else {
+    tft.print("Auto-boot paused.");
   }
 }
 
@@ -103,19 +130,14 @@ void drawMenu() {
 
   tft.setTextSize(1);
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  tft.setCursor(20, 205);
+  tft.setCursor(20, 202);
   tft.println("PS1 D-Pad: Select  |  X / Start: Boot");
-  if (!userMoved) {
-    int rem = 4 - ((millis() - startTime) / 1000);
-    if (rem < 0) rem = 0;
-    tft.setCursor(20, 220);
-    tft.printf("Auto-booting #1 in %ds...", rem);
-  }
+  drawCountdown(4);
 }
 
 void setup() {
   tft.init();
-  tft.setRotation(1);
+  tft.setRotation(3); // Flipped 180 degrees right-side up!
   tft.setBrightness(220);
   startTime = millis();
   drawMenu();
@@ -126,10 +148,10 @@ void loop() {
   if (!userMoved) {
     int sec = (millis() - startTime) / 1000;
     if (sec >= 4) {
-      bootPartition(items[0].subtype);
+      bootSlot(0);
     } else if (sec != lastSec) {
       lastSec = sec;
-      drawMenu();
+      drawCountdown(4 - sec);
     }
   }
 
@@ -143,7 +165,7 @@ void loop() {
       selected = (selected - 1 + NUM_ITEMS) % NUM_ITEMS;
       drawMenu();
     } else if (psx.buttonJustPressed(PSB_CROSS) || psx.buttonJustPressed(PSB_START)) {
-      bootPartition(items[selected].subtype);
+      bootSlot(selected);
     }
   }
   delay(20);

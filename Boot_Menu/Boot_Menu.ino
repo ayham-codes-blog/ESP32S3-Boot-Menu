@@ -10,10 +10,9 @@ class LGFX : public lgfx::LGFX_Device {
 public:
   LGFX(void) {
     {
-          {
       auto cfg = _bus.config();
       cfg.spi_host   = SPI2_HOST;
-      cfg.spi_mode   = 0;        // Must be 0 (idles GPIO 48 LOW, matches working version!)
+      cfg.spi_mode   = 0;
       cfg.freq_write = 40000000;
       cfg.pin_sclk   = 48;
       cfg.pin_mosi   = 12;

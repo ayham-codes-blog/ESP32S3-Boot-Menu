@@ -97,7 +97,6 @@ bool psxPoll() {
   digitalWrite(PIN_PSX_ATT, HIGH);
 
   if (psxData[2] == 0x5A) {
-    // Active-low buttons inverted to active-high 16-bit mask
     btnCurr = ~((uint16_t)psxData[3] | ((uint16_t)psxData[4] << 8));
     return true;
   }
@@ -105,7 +104,6 @@ bool psxPoll() {
   return false;
 }
 
-// Standard PSX button bitmasks
 #define PSX_SELECT   (1 << 0)
 #define PSX_START    (1 << 3)
 #define PSX_UP       (1 << 4)
@@ -169,6 +167,49 @@ void scanPartitions() {
   esp_partition_iterator_release(it);
 }
 
+void drawMenuItems() {
+  int maxShow = numEntries > 5 ? 5 : numEntries;
+  for (int i = 0; i < maxShow; i++) {
+    int y = 48 + (i * 30);
+    if (i == selected) {
+      tft.fillRoundRect(16, y - 4, 288, 24, 5, TFT_NAVY);
+      tft.setTextSize(2);
+      tft.setTextColor(TFT_YELLOW, TFT_NAVY);
+    } else {
+      // Overwrite only this row's background in black (no full-screen clear!)
+      tft.fillRect(16, y - 4, 288, 24, TFT_BLACK);
+      tft.setTextSize(2);
+      tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    }
+    tft.setCursor(24, y);
+    tft.println(entries[i].title);
+  }
+}
+
+void drawStatus() {
+  tft.fillRect(16, 202, 290, 36, TFT_BLACK);
+  tft.setTextSize(1);
+  tft.setTextColor(psxConnected ? TFT_GREEN : TFT_ORANGE, TFT_BLACK);
+  tft.setCursor(20, 204);
+  tft.print(psxConnected ? "PS1/Wireless Pad: CONNECTED" : "PS1/Wireless Pad: Waiting...");
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setCursor(20, 220);
+  tft.print("D-Pad / Stick: Select  |  X / Start: Boot");
+}
+
+void drawFullScreen() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.setCursor(20, 14);
+  tft.println("ESP32-S3 BOOT MENU");
+  tft.drawFastHLine(20, 38, 280, TFT_DARKGREY);
+
+  drawMenuItems();
+  drawStatus();
+}
+
 void bootSlot(int idx) {
   if (idx < 0 || idx >= numEntries || entries[idx].part == NULL) return;
   const esp_partition_t* part = entries[idx].part;
@@ -190,44 +231,8 @@ void bootSlot(int idx) {
     tft.setCursor(20, 160);
     tft.printf("OTA Err: 0x%X", err);
     delay(2500);
-    drawMenu();
+    drawFullScreen();
   }
-}
-
-void drawStatus() {
-  tft.fillRect(16, 202, 290, 36, TFT_BLACK);
-  tft.setTextSize(1);
-  tft.setTextColor(psxConnected ? TFT_GREEN : TFT_ORANGE, TFT_BLACK);
-  tft.setCursor(20, 204);
-  tft.print(psxConnected ? "PS1/Wireless Pad: CONNECTED" : "PS1/Wireless Pad: Waiting...");
-
-  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  tft.setCursor(20, 220);
-  tft.print("D-Pad / Stick: Select  |  X / Start: Boot");
-}
-
-void drawMenu() {
-  tft.fillScreen(TFT_BLACK);
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setCursor(20, 14);
-  tft.println("ESP32-S3 BOOT MENU");
-  tft.drawFastHLine(20, 38, 280, TFT_DARKGREY);
-
-  int maxShow = numEntries > 5 ? 5 : numEntries;
-  for (int i = 0; i < maxShow; i++) {
-    int y = 48 + (i * 30);
-    if (i == selected) {
-      tft.fillRoundRect(16, y - 4, 288, 24, 5, TFT_NAVY);
-      tft.setTextColor(TFT_YELLOW, TFT_NAVY);
-    } else {
-      tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    }
-    tft.setCursor(24, y);
-    tft.println(entries[i].title);
-  }
-
-  drawStatus();
 }
 
 void setup() {
@@ -238,7 +243,7 @@ void setup() {
   psxInit();
   psxConnected = psxPoll();
   scanPartitions();
-  drawMenu();
+  drawFullScreen();
 }
 
 void loop() {
@@ -254,7 +259,6 @@ void loop() {
     bool moveDown = btnJustPressed(PSX_DOWN);
     bool moveUp   = btnJustPressed(PSX_UP);
 
-    // Left Analog Stick Y-axis is psxData[8]
     if ((millis() - lastStickMove > 220)) {
       if (psxData[8] > 200) { moveDown = true; lastStickMove = millis(); }
       else if (psxData[8] < 55) { moveUp = true; lastStickMove = millis(); }
@@ -262,10 +266,10 @@ void loop() {
 
     if (moveDown) {
       selected = (selected + 1) % numEntries;
-      drawMenu();
+      drawMenuItems(); // Updates only the rows—zero flicker!
     } else if (moveUp) {
       selected = (selected - 1 + numEntries) % numEntries;
-      drawMenu();
+      drawMenuItems(); // Updates only the rows—zero flicker!
     } else if (btnJustPressed(PSX_CROSS) || btnJustPressed(PSX_START)) {
       bootSlot(selected);
     }

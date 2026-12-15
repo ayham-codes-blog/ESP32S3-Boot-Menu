@@ -12,7 +12,7 @@ public:
     {
       auto cfg = _bus.config();
       cfg.spi_host   = SPI2_HOST;
-      cfg.spi_mode   = 0;
+      cfg.spi_mode   = 3; // Required for CS-less ILI9341 displays
       cfg.freq_write = 40000000;
       cfg.pin_sclk   = 48;
       cfg.pin_mosi   = 12;
@@ -53,8 +53,8 @@ const byte PIN_PSX_CMD  = 16; // Also Sega Pin 2 (Blue - Down / Y)
 const byte PIN_PSX_ATT  = 17; // Also Sega Pin 3 (Green - Left / X)
 const byte PIN_PSX_CLK  = 18; // Also Sega Pin 4 (Brown - Right / Mode)
 
-// Dedicated Sega DB9 Pins
-const byte PIN_SEGA_BA  = 7;  // Sega Pin 6 (Orange - B / A) — moved off GPIO 4 (Battery ADC)
+// Dedicated Sega DB9 Pins (GPIO 4 avoided because it is Battery ADC)
+const byte PIN_SEGA_BA  = 7;  // Sega Pin 6 (Orange - B / A)
 const byte PIN_SEGA_SEL = 5;  // Sega Pin 7 (Red - SELECT Mux)
 const byte PIN_SEGA_CS  = 6;  // Sega Pin 9 (Grey - C / Start)
 
@@ -435,7 +435,6 @@ void bootSlot(int idx) {
 }
 
 void setup() {
-  delay(100);
   tft.init();
   tft.setRotation(3);
   pollController();

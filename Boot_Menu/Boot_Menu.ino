@@ -435,6 +435,7 @@ void bootSlot(int idx) {
 }
 
 void setup() {
+  delay(100);
   tft.init();
   tft.setRotation(3);
   pollController();

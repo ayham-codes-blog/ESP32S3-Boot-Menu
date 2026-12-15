@@ -22,6 +22,9 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
           arduino-cli lib install "LovyanGFX"
+          arduino-cli lib install "NimBLE-Arduino"
+          mkdir -p ~/Arduino/libraries
+          git clone https://github.com/lemmingDev/ESP32-BLE-Gamepad.git ~/Arduino/libraries/ESP32-BLE-Gamepad
           arduino-cli lib install "PsxNewLib"
           sed -i 's/\bpoll\b/psx_poll/g' ~/Arduino/libraries/PsxNewLib/src/PsxNewLib.h
 

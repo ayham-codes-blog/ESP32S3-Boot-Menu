@@ -54,7 +54,7 @@ const byte PIN_PSX_ATT  = 17; // Also Sega Pin 3 (Green - Left / X)
 const byte PIN_PSX_CLK  = 18; // Also Sega Pin 4 (Brown - Right / Mode)
 
 // Dedicated Sega DB9 Pins
-const byte PIN_SEGA_BA  = 4;  // Sega Pin 6 (Orange - B / A)
+const byte PIN_SEGA_BA  = 7;  // Sega Pin 6 (Orange - B / A) — moved off GPIO 4 (Battery ADC)
 const byte PIN_SEGA_SEL = 5;  // Sega Pin 7 (Red - SELECT Mux)
 const byte PIN_SEGA_CS  = 6;  // Sega Pin 9 (Grey - C / Start)
 

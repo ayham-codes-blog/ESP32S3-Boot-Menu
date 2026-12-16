@@ -282,9 +282,14 @@ void scanPartitions() {
     if (!isSystemPart) {
       uint8_t magic = 0;
       esp_partition_read(p, 0, &magic, 1);
-      if (magic == 0xE9) {
-        snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
-                 "%d. %s (0x%lX)", numEntries + 1, p->label, (unsigned long)p->address);
+            if (magic == 0xE9) {
+        if (p->address == 0x5C0000 || strcmp(p->label, "ext-app") == 0) {
+          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+                   "%d. USB KB/Mouse + Pad", numEntries + 1);
+        } else {
+          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+                   "%d. %s (0x%lX)", numEntries + 1, p->label, (unsigned long)p->address);
+        }
         entries[numEntries].part = p;
         numEntries++;
       }

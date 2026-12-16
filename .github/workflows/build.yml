@@ -25,6 +25,8 @@ jobs:
           arduino-cli lib install "NimBLE-Arduino"
           mkdir -p ~/Arduino/libraries
           git clone https://github.com/lemmingDev/ESP32-BLE-Gamepad.git ~/Arduino/libraries/ESP32-BLE-Gamepad
+          # Pinned: includes the bonded-reconnect fix (PR #363)
+          git -C ~/Arduino/libraries/ESP32-BLE-Gamepad checkout 570028c832b1106d9877988ef74711e314b10389
           arduino-cli lib install "PsxNewLib"
           sed -i 's/\bpoll\b/psx_poll/g' ~/Arduino/libraries/PsxNewLib/src/PsxNewLib.h
 
@@ -40,4 +42,3 @@ jobs:
         with:
           name: Boot_Menu
           path: ./build/Boot_Menu.ino.bin
-        

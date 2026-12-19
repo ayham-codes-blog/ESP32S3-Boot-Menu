@@ -62,5 +62,5 @@ jobs:
           name: Boot_Menu
           path: |
             ./build/Boot_Menu.ino.bin
-            ./partitions/partitions.bin
-            ./partitions/partitions.csv
+            ./partitions.bin
+            ./partitions.csv

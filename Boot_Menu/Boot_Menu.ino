@@ -2,6 +2,10 @@
 #include <BleGamepad.h>
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "usb/usb_host.h"   // ESP-IDF USB host stack (GPIO19 = D-, GPIO20 = D+)
 
 class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ILI9341 _panel;
@@ -46,6 +50,213 @@ public:
 
 LGFX tft;
 BleGamepad bleGamepad("PS1 & Sega BLE Pad", "Espressif", 100);
+
+// =====================================================================
+//  USB HID boot-keyboard host (GPIO 19 / 20, same pins RetroGo uses)
+//  Plain ESP-IDF usb_host API, no extra library. Keyboard must be plugged
+//  in directly (the IDF host in core 3.1.1 has no hub support).
+// =====================================================================
+static QueueHandle_t kbQueue = NULL;        // HID usage codes of new key presses
+static volatile bool kbConnected = false;   // a boot keyboard is enumerated and streaming
+
+static usb_host_client_handle_t kbClient = NULL;
+static usb_device_handle_t      kbDev = NULL;
+static usb_transfer_t*          kbIn = NULL;
+static uint8_t                  kbIface = 0;
+static volatile bool            kbActive = false;     // allow resubmitting the IN transfer
+static volatile bool            kbInFlight = false;   // IN transfer currently owned by the host
+static volatile uint8_t         pendingAddr = 0;      // new device waiting to be examined
+static volatile bool            goneFlag = false;
+static volatile usb_device_handle_t goneDev = NULL;
+static volatile bool            ctrlDone = false;
+static uint8_t                  prevKeys[6] = {0};
+
+static void kbHandleReport(const uint8_t* r) {
+  if (r[2] == 0x01) return;                 // rollover error report, ignore
+  for (int i = 2; i < 8; i++) {
+    uint8_t k = r[i];
+    if (k < 0x04) continue;
+    bool wasDown = false;
+    for (int j = 0; j < 6; j++) if (prevKeys[j] == k) wasDown = true;
+    if (!wasDown && kbQueue) xQueueSend(kbQueue, &k, 0);
+  }
+  memcpy(prevKeys, r + 2, 6);
+}
+
+static void kbInCb(usb_transfer_t* t) {
+  kbInFlight = false;
+  if (t->status == USB_TRANSFER_STATUS_COMPLETED) {
+    if (t->actual_num_bytes >= 8) kbHandleReport(t->data_buffer);
+    if (kbActive) {
+      kbInFlight = true;
+      if (usb_host_transfer_submit(t) != ESP_OK) { kbInFlight = false; kbActive = false; }
+    }
+  } else {
+    kbActive = false;                       // NO_DEVICE / CANCELED / STALL / ERROR
+  }
+}
+
+static void kbCtrlCb(usb_transfer_t* t) { ctrlDone = true; }
+
+// HID class request, no data stage (SET_PROTOCOL / SET_IDLE)
+static bool hidClassRequest(uint8_t req, uint16_t val, uint16_t idx) {
+  usb_transfer_t* t = NULL;
+  if (usb_host_transfer_alloc(sizeof(usb_setup_packet_t), 0, &t) != ESP_OK) return false;
+  usb_setup_packet_t* s = (usb_setup_packet_t*)t->data_buffer;
+  s->bmRequestType = 0x21;                  // host->device, class, interface
+  s->bRequest = req;
+  s->wValue = val;
+  s->wIndex = idx;
+  s->wLength = 0;
+  t->num_bytes = sizeof(usb_setup_packet_t);
+  t->device_handle = kbDev;
+  t->bEndpointAddress = 0;
+  t->callback = kbCtrlCb;
+  t->context = NULL;
+  ctrlDone = false;
+  if (usb_host_transfer_submit_control(kbClient, t) != ESP_OK) {
+    usb_host_transfer_free(t);
+    return false;
+  }
+  uint32_t t0 = millis();
+  while (!ctrlDone && millis() - t0 < 500) usb_host_client_handle_events(kbClient, pdMS_TO_TICKS(20));
+  if (!ctrlDone) return false;              // still owned by the host: leak instead of freeing
+  bool ok = (t->status == USB_TRANSFER_STATUS_COMPLETED);
+  usb_host_transfer_free(t);
+  return ok;
+}
+
+static void kbDetach() {
+  kbActive = false;
+  uint32_t t0 = millis();
+  while (kbInFlight && millis() - t0 < 300) usb_host_client_handle_events(kbClient, pdMS_TO_TICKS(20));
+  if (kbIn && !kbInFlight) { usb_host_transfer_free(kbIn); kbIn = NULL; }
+  if (kbDev) {
+    usb_host_interface_release(kbClient, kbDev, kbIface);
+    usb_host_device_close(kbClient, kbDev);
+    kbDev = NULL;
+  }
+  memset(prevKeys, 0, sizeof(prevKeys));
+  kbConnected = false;
+}
+
+static void kbTryAttach(uint8_t addr) {
+  if (kbDev) return;                        // already have a keyboard
+  usb_device_handle_t dev = NULL;
+  if (usb_host_device_open(kbClient, addr, &dev) != ESP_OK) return;
+
+  const usb_config_desc_t* cfg = NULL;
+  if (usb_host_get_active_config_descriptor(dev, &cfg) != ESP_OK || !cfg) {
+    usb_host_device_close(kbClient, dev);
+    return;
+  }
+
+  // Walk the descriptors for a HID boot-keyboard interface and its interrupt IN endpoint
+  const uint8_t* p = (const uint8_t*)cfg;
+  int total = cfg->wTotalLength;
+  int pos = 0;
+  int ifNum = -1;
+  bool inKbIface = false;
+  uint8_t epAddr = 0;
+  uint16_t epMps = 0;
+  while (pos + 2 <= total && p[pos] >= 2) {
+    uint8_t len = p[pos], type = p[pos + 1];
+    if (type == 0x04 && len >= 9) {         // interface descriptor
+      inKbIface = (ifNum < 0) && p[pos + 5] == 0x03 && p[pos + 6] == 0x01 && p[pos + 7] == 0x01;
+      if (inKbIface) ifNum = p[pos + 2];
+    } else if (type == 0x05 && len >= 7 && inKbIface && epAddr == 0) {   // endpoint descriptor
+      if ((p[pos + 2] & 0x80) && (p[pos + 3] & 0x03) == 0x03) {         // interrupt IN
+        epAddr = p[pos + 2];
+        epMps = p[pos + 4] | (p[pos + 5] << 8);
+      }
+    }
+    pos += len;
+  }
+  if (ifNum < 0 || epAddr == 0 || epMps == 0) {
+    usb_host_device_close(kbClient, dev);
+    return;
+  }
+
+  if (usb_host_interface_claim(kbClient, dev, ifNum, 0) != ESP_OK) {
+    usb_host_device_close(kbClient, dev);
+    return;
+  }
+  kbDev = dev;
+  kbIface = ifNum;
+
+  hidClassRequest(0x0B, 0, ifNum);          // SET_PROTOCOL: boot protocol (errors ignored)
+  hidClassRequest(0x0A, 0, ifNum);          // SET_IDLE: 0 (many keyboards stall this, ignored)
+
+  if (usb_host_transfer_alloc(epMps, 0, &kbIn) != ESP_OK) { kbDetach(); return; }
+  kbIn->device_handle = kbDev;
+  kbIn->bEndpointAddress = epAddr;
+  kbIn->num_bytes = epMps;                  // must be a multiple of the endpoint's max packet size
+  kbIn->callback = kbInCb;
+  kbIn->context = NULL;
+  kbActive = true;
+  kbInFlight = true;
+  if (usb_host_transfer_submit(kbIn) != ESP_OK) {
+    kbInFlight = false;
+    kbDetach();
+    return;
+  }
+  kbConnected = true;
+}
+
+static void kbClientEventCb(const usb_host_client_event_msg_t* msg, void* arg) {
+  if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
+    pendingAddr = msg->new_dev.address;
+  } else if (msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE) {
+    goneDev = msg->dev_gone.dev_hdl;
+    goneFlag = true;
+  }
+}
+
+static void usbDaemonTask(void* arg) {
+  for (;;) {
+    uint32_t flags = 0;
+    usb_host_lib_handle_events(portMAX_DELAY, &flags);
+  }
+}
+
+static void usbClientTask(void* arg) {
+  usb_host_client_config_t cc = {};
+  cc.is_synchronous = false;
+  cc.max_num_event_msg = 5;
+  cc.async.client_event_callback = kbClientEventCb;
+  cc.async.callback_arg = NULL;
+  if (usb_host_client_register(&cc, &kbClient) != ESP_OK) { vTaskDelete(NULL); return; }
+
+  // A keyboard that was already plugged in before we registered
+  uint8_t addrs[8];
+  int n = 0;
+  if (usb_host_device_addr_list_fill(sizeof(addrs), addrs, &n) == ESP_OK) {
+    for (int i = 0; i < n; i++) kbTryAttach(addrs[i]);
+  }
+
+  for (;;) {
+    usb_host_client_handle_events(kbClient, pdMS_TO_TICKS(100));
+    if (goneFlag) {
+      goneFlag = false;
+      if (kbDev && goneDev == kbDev) kbDetach();
+    }
+    if (pendingAddr) {
+      uint8_t a = pendingAddr;
+      pendingAddr = 0;
+      kbTryAttach(a);
+    }
+  }
+}
+
+static void startUsbHost() {
+  kbQueue = xQueueCreate(16, sizeof(uint8_t));
+  usb_host_config_t hc = {};
+  hc.skip_phy_setup = false;
+  hc.intr_flags = ESP_INTR_FLAG_LEVEL1;
+  if (usb_host_install(&hc) != ESP_OK) return;
+  xTaskCreatePinnedToCore(usbDaemonTask, "usb_daemon", 4096, NULL, 3, NULL, 0);
+  xTaskCreatePinnedToCore(usbClientTask, "usb_client", 6144, NULL, 2, NULL, 0);
+}
 
 // Shared PS1 + Sega Pins
 const byte PIN_PSX_DAT  = 15; // Also Sega Pin 1 (White - Up / Z)
@@ -242,6 +453,8 @@ int appMode = 0;
 bool bleStarted = false;
 bool lastBleConn = false;
 bool screenSleeping = false;
+bool manualWake = false;
+bool lastKbConn = false;
 unsigned long bleWakeTimer = 0;
 
 struct BootEntry {
@@ -252,6 +465,25 @@ struct BootEntry {
 BootEntry entries[10];
 int numEntries = 0;
 int selected = 0;
+// Friendly names for partitions by label. Order here = order in the menu.
+struct KnownApp { const char* label; const char* title; };
+static const KnownApp KNOWN_APPS[] = {
+  { "usb-hid",  "USB KB/Mouse + Pad" },
+  { "mediabox", "MediaBox" },
+};
+// Retro-Go partitions: reached through the "launcher" entry, never listed on their own
+static const char* HIDDEN_LABELS[] = { "launcher", "retro-core", "prboom-go", "gwenesis", "fmsx" };
+
+static bool partHasImage(const esp_partition_t* p) {
+  uint8_t magic = 0;
+  return esp_partition_read(p, 0, &magic, 1) == ESP_OK && magic == 0xE9;
+}
+
+static bool labelIn(const char* label, const char* const* list, int n) {
+  for (int i = 0; i < n; i++) if (strcmp(label, list[i]) == 0) return true;
+  return false;
+}
+
 void scanPartitions() {
   numEntries = 0;
 
@@ -267,32 +499,33 @@ void scanPartitions() {
     numEntries++;
   }
 
+  const esp_partition_t* running = esp_ota_get_running_partition();
+
+  // Named apps first, in a fixed order
+  for (size_t k = 0; k < sizeof(KNOWN_APPS) / sizeof(KNOWN_APPS[0]) && numEntries < 10; k++) {
+    const esp_partition_t* p = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, KNOWN_APPS[k].label);
+    if (p == NULL || p == running || !partHasImage(p)) continue;
+    snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+             "%d. %s", numEntries + 1, KNOWN_APPS[k].title);
+    entries[numEntries].part = p;
+    numEntries++;
+  }
+
+  // Anything else that holds a valid image (future apps), shown by label + address
   esp_partition_iterator_t it = esp_partition_find(
       ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
-
   while (it != NULL && numEntries < 10) {
     const esp_partition_t* p = esp_partition_get(it);
-    bool isSystemPart = (p->address == 0x10000 ||
-                         p->address == 0x4C0000 ||
-                         strcmp(p->label, "retro-core") == 0 ||
-                         strcmp(p->label, "prboom-go") == 0 ||
-                         strcmp(p->label, "gwenesis") == 0 ||
-                         strcmp(p->label, "fmsx") == 0);
-
-    if (!isSystemPart) {
-      uint8_t magic = 0;
-      esp_partition_read(p, 0, &magic, 1);
-            if (magic == 0xE9) {
-        if (p->address == 0x5C0000 || strcmp(p->label, "ext-app") == 0) {
-          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
-                   "%d. USB KB/Mouse + Pad", numEntries + 1);
-        } else {
-          snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
-                   "%d. %s (0x%lX)", numEntries + 1, p->label, (unsigned long)p->address);
-        }
-        entries[numEntries].part = p;
-        numEntries++;
-      }
+    bool known = false;
+    for (size_t k = 0; k < sizeof(KNOWN_APPS) / sizeof(KNOWN_APPS[0]); k++)
+      if (strcmp(p->label, KNOWN_APPS[k].label) == 0) known = true;
+    bool hidden = labelIn(p->label, HIDDEN_LABELS, sizeof(HIDDEN_LABELS) / sizeof(HIDDEN_LABELS[0]));
+    if (!known && !hidden && p != running && partHasImage(p)) {
+      snprintf(entries[numEntries].title, sizeof(entries[numEntries].title),
+               "%d. %s (0x%lX)", numEntries + 1, p->label, (unsigned long)p->address);
+      entries[numEntries].part = p;
+      numEntries++;
     }
     it = esp_partition_next(it);
   }
@@ -300,9 +533,15 @@ void scanPartitions() {
 }
 
 void drawMenuItems() {
-  int maxShow = numEntries > 5 ? 5 : numEntries;
-  for (int i = 0; i < maxShow; i++) {
-    int y = 48 + (i * 30);
+  const int VISIBLE = 5;
+  int top = (selected >= VISIBLE) ? selected - VISIBLE + 1 : 0;
+  for (int row = 0; row < VISIBLE; row++) {
+    int i = top + row;
+    int y = 48 + (row * 30);
+    if (i >= numEntries) {
+      tft.fillRect(16, y - 4, 288, 24, TFT_BLACK);
+      continue;
+    }
     if (i == selected) {
       tft.fillRoundRect(16, y - 4, 288, 24, 5, TFT_NAVY);
       tft.setTextSize(2);
@@ -318,9 +557,9 @@ void drawMenuItems() {
 }
 
 void drawStatus() {
-  tft.fillRect(16, 202, 290, 36, TFT_BLACK);
+  tft.fillRect(16, 200, 290, 40, TFT_BLACK);
   tft.setTextSize(1);
-  tft.setCursor(20, 204);
+  tft.setCursor(20, 202);
   if (padType == 1) {
     tft.setTextColor(TFT_GREEN, TFT_BLACK);
     tft.print("Pad: PS1 / WIRELESS CONNECTED");
@@ -332,9 +571,18 @@ void drawStatus() {
     tft.print("Pad: Waiting for PS1 or Sega...");
   }
 
+  tft.setCursor(20, 213);
+  if (kbConnected) {
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.print("Keyboard: USB CONNECTED");
+  } else {
+    tft.setTextColor(TFT_ORANGE, TFT_BLACK);
+    tft.print("Keyboard: plug in USB (GPIO 19/20)");
+  }
+
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  tft.setCursor(20, 220);
-  tft.print("D-Pad: Select  |  X / A / Start: Boot");
+  tft.setCursor(20, 226);
+  tft.print("Arrows/D-Pad: Select | Enter/X/Start: Boot");
 }
 
 void drawMenuScreen() {
@@ -392,6 +640,8 @@ void drawBleScreen(bool keepAwake) {
   tft.println("PS1: SEL+TRIANGLE | Sega: MODE+X -> Screen");
   tft.setCursor(20, 202);
   tft.println("PS1: SEL+ST+L1+R1 | Sega: ST+MODE+A+C -> Menu");
+  tft.setCursor(20, 219);
+  tft.println("USB keyboard: Esc -> Menu");
 }
 
 void enterBleMode() {
@@ -439,19 +689,51 @@ void bootSlot(int idx) {
   }
 }
 
+// USB keyboard: arrows/WASD move, Enter/Space boot, 1-9 jump+boot, Esc leaves BLE pad mode
+void handleKey(uint8_t k) {
+  if (appMode == 0) {
+    if (k == 0x51 || k == 0x4F || k == 0x16) {            // Down, Right, S
+      if (numEntries > 0) { selected = (selected + 1) % numEntries; drawMenuItems(); }
+    } else if (k == 0x52 || k == 0x50 || k == 0x1A) {     // Up, Left, W
+      if (numEntries > 0) { selected = (selected - 1 + numEntries) % numEntries; drawMenuItems(); }
+    } else if (k == 0x28 || k == 0x58 || k == 0x2C) {     // Enter, keypad Enter, Space
+      manualWake = false;
+      bootSlot(selected);
+    } else if (k >= 0x1E && k <= 0x26) {                  // 1..9
+      int idx = k - 0x1E;
+      if (idx < numEntries) {
+        selected = idx;
+        drawMenuItems();
+        manualWake = false;
+        bootSlot(idx);
+      }
+    }
+  } else if (k == 0x29) {                                 // Esc
+    appMode = 0;
+    drawMenuScreen();
+  }
+}
+
 void setup() {
   tft.init();
   tft.setRotation(3);
   pollController();
   lastPadType = padType;
   scanPartitions();
+  startUsbHost();
   drawMenuScreen();
 }
 
 void loop() {
   static unsigned long lastStickMove = 0;
-  static bool manualWake = false;
   int currentPad = pollController();
+
+  uint8_t key;
+  while (kbQueue && xQueueReceive(kbQueue, &key, 0) == pdTRUE) handleKey(key);
+  if (kbConnected != lastKbConn) {
+    lastKbConn = kbConnected;
+    if (appMode == 0) drawStatus();
+  }
 
   if (appMode == 0) {
     if (currentPad != lastPadType) {

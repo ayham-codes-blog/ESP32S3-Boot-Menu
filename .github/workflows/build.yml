@@ -37,8 +37,20 @@ jobs:
             --output-dir ./build \
             ./Boot_Menu
 
+      - name: Check image fits the boot-menu slot (0xC0000 = 786432 bytes)
+        run: |
+          SIZE=$(stat -c%s ./build/Boot_Menu.ino.bin)
+          echo "Boot_Menu.ino.bin = $SIZE bytes (slot 786432, free $((786432 - SIZE)))"
+          if [ "$SIZE" -gt 786432 ]; then
+            echo "::error::Boot_Menu.ino.bin is larger than the boot-menu partition - do NOT flash it at 0x4E0000"
+            exit 1
+          fi
+
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Boot_Menu
-          path: ./build/Boot_Menu.ino.bin
+          path: |
+            ./build/Boot_Menu.ino.bin
+            ./partitions/partitions.bin
+            ./partitions/partitions.csv

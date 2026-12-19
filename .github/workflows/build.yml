@@ -30,6 +30,16 @@ jobs:
           arduino-cli lib install "PsxNewLib"
           sed -i 's/\bpoll\b/psx_poll/g' ~/Arduino/libraries/PsxNewLib/src/PsxNewLib.h
 
+      - name: Stop the Arduino core from erasing the shared NVS
+        run: |
+          # initArduino() erases the first NVS partition when it reports "full" or "new version".
+          # NVS is shared with the other firmwares, so turn that erase into a harmless failure.
+          F=$(find ~/.arduino15/packages/esp32/hardware/esp32/3.1.1/cores/esp32 -name esp32-hal-misc.c)
+          test -f "$F"
+          grep -q 'esp_partition_erase_range(partition, 0, partition->size)' "$F"
+          sed -i 's/esp_partition_erase_range(partition, 0, partition->size)/ESP_FAIL/' "$F"
+          ! grep -q 'esp_partition_erase_range(partition, 0, partition->size)' "$F"
+
       - name: Compile Boot Menu Binary
         run: |
           arduino-cli compile \

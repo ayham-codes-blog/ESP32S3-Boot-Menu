@@ -1,7 +1,6 @@
 #include <LovyanGFX.hpp>
 #include <BleGamepad.h>
 #include <SPI.h>
-#include <SD.h>
 #include <time.h>
 #include <sys/time.h>
 #include "nvs.h"
@@ -40,10 +39,10 @@ constexpr int PIN_SD_MISO = 9;
 constexpr int PIN_SD_SCK  = 13;   // <-- ASSUMED. Check which GPIO your module's SCK really uses.
 constexpr uint32_t SD_SPI_HZ = 10000000;
 
-// GPIOs that SD must never touch: battery ADC, TFT, pads, USB, flash/PSRAM (26-37)
+// GPIOs that SD must never touch: PS/2, mic, amp, TFT, pads, USB, flash/PSRAM (26-37)
 constexpr bool sdPinAllowed(int p) {
   return p == -1 || (p >= 0 && p <= 48 && p != 3 && p != 4 && p != 5 && p != 6 && p != 7 &&
-         p != 12 && !(p >= 15 && p <= 20) && !(p >= 26 && p <= 37) && p != 39 && p != 47 && p != 48);
+         p != 12 && p != 1 && p != 2 && p != 8 && p != 14 && !(p >= 40 && p <= 42) && !(p >= 15 && p <= 20) && !(p >= 26 && p <= 37) && p != 39 && p != 47 && p != 48);
 }
 static_assert(sdPinAllowed(PIN_SD_CS) && sdPinAllowed(PIN_SD_MOSI) &&
               sdPinAllowed(PIN_SD_MISO) && sdPinAllowed(PIN_SD_SCK),
@@ -122,54 +121,13 @@ static StoreInfo readStore(StoreId id) {
 }
 
 // =====================================================================
-//  SD card (own SPI3 bus and own task, so it never stalls the menu)
-// =====================================================================
-static SPIClass sdSpi(HSPI);                    // HSPI = SPI3 on the S3; the TFT owns SPI2
-
-static void sdTask(void* arg) {
-  static uint8_t sector[512];
-  bool mounted = false;
-  sdSpi.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
-  gpio_pullup_en((gpio_num_t)PIN_SD_MISO);      // no floating line with an empty slot
-
-  for (;;) {
-    if (!storagePaused) {
-      if (!mounted) {
-        // format_if_empty stays false: a card is never formatted
-        if (SD.begin(PIN_SD_CS, sdSpi, SD_SPI_HZ, "/sd", 1, false)) {
-          mounted = true;
-          publishState(STORE_SD, ST_READING);
-          StoreInfo s = {};
-          s.state = ST_READY;
-          s.total = SD.totalBytes();
-          s.used = SD.usedBytes();              // can take seconds on a big card
-          s.usedKnown = s.total > 0;
-          strcpy(s.fs, "FAT");
-          publishStore(STORE_SD, s);
-        } else {
-          SD.end();
-        }
-      } else if (!SD.readRAW(sector, 0)) {      // card pulled out
-        SD.end();
-        mounted = false;
-        publishState(STORE_SD, ST_NONE);
-      }
-    }
-    vTaskDelay(pdMS_TO_TICKS(3000));
-  }
-}
-
-static void startSdMonitor() {
-  if (PIN_SD_CS < 0 || PIN_SD_MOSI < 0 || PIN_SD_MISO < 0 || PIN_SD_SCK < 0) return;
-  xTaskCreatePinnedToCore(sdTask, "sd_mon", 6144, NULL, 1, NULL, 0);
-}
-
-// =====================================================================
-//  Read-only filesystem probe for USB drives (never writes to the drive)
+//  Read-only filesystem probe for SD cards and USB drives (never writes)
 // =====================================================================
 static inline uint16_t rd16(const uint8_t* p) { return p[0] | (p[1] << 8); }
 static inline uint32_t rd32(const uint8_t* p) { return rd16(p) | ((uint32_t)rd16(p + 2) << 16); }
 static inline uint64_t rd64(const uint8_t* p) { return rd32(p) | ((uint64_t)rd32(p + 4) << 32); }
+
+static bool sdReadSector(uint32_t lba, uint8_t* out);   // defined in the SD section below
 
 static bool isVolumeBootSector(const uint8_t* s) {
   if (s[510] != 0x55 || s[511] != 0xAA) return false;
@@ -213,6 +171,15 @@ static bool probeVolume(SectorReader rd, uint32_t start, uint8_t* s, StoreInfo& 
     strcpy(out.fs, "FAT32");
     if (rd(start + fsInfo, s) && rd32(s) == 0x41615252 && rd32(s + 484) == 0x61417272)
       freeClusters = rd32(s + 488);
+    if (freeClusters > clusters && rd == sdReadSector) {  // no cached count: scan the FAT (SD only)
+      uint32_t count = 0;
+      bool ok = true;
+      for (uint32_t c = 2; ok && c < clusters + 2; c++) {
+        if (c == 2 || (c % 128) == 0) ok = rd(start + rsvd + c / 128, s);
+        if (ok && (rd32(s + (c % 128) * 4) & 0x0FFFFFFF) == 0) count++;
+      }
+      if (ok) freeClusters = count;
+    }
   } else if (clusters >= 4085) {                        // FAT16: small table, just count it
     strcpy(out.fs, "FAT16");
     uint32_t count = 0;
@@ -234,8 +201,8 @@ static bool probeVolume(SectorReader rd, uint32_t start, uint8_t* s, StoreInfo& 
 }
 
 // Handles a bare volume, an MBR disk or a GPT disk (reports the largest recognised volume)
-static bool probeDisk(SectorReader rd, StoreInfo& out) {
-  static uint8_t s[512];
+// "s" is a 512-byte scratch buffer owned by the calling task
+static bool probeDisk(SectorReader rd, uint8_t* s, StoreInfo& out) {
   uint32_t starts[4] = {0};
   if (!rd(0, s)) return false;
   if (isVolumeBootSector(s)) return probeVolume(rd, 0, s, out);
@@ -264,6 +231,159 @@ static bool probeDisk(SectorReader rd, StoreInfo& out) {
     }
   }
   return found;
+}
+
+// =====================================================================
+//  SD card: minimal read-only SPI-mode driver on its own SPI3 bus and task.
+//  No SD / FS / FatFs libraries, and no write command exists in this code.
+// =====================================================================
+static SPIClass sdSpi(HSPI);                    // HSPI = SPI3 on the S3; the TFT owns SPI2
+static bool sdBlockAddr = false;                // true for SDHC / SDXC
+
+static void sdRelease() {
+  digitalWrite(PIN_SD_CS, HIGH);
+  sdSpi.transfer(0xFF);                         // lets the card let go of MISO
+  sdSpi.endTransaction();
+}
+
+static bool sdWaitByte(uint8_t& b, uint8_t skip, uint32_t ms) {
+  uint32_t t0 = millis();
+  do {
+    b = sdSpi.transfer(0xFF);
+    if (b != skip) return true;
+    vTaskDelay(0);
+  } while (millis() - t0 < ms);
+  return false;
+}
+
+// Sends one command and returns R1 (0xFF = no answer). CS stays low until sdRelease().
+static uint8_t sdCommand(uint8_t cmd, uint32_t arg, uint32_t hz) {
+  sdSpi.beginTransaction(SPISettings(hz, MSBFIRST, SPI_MODE0));
+  digitalWrite(PIN_SD_CS, LOW);
+  if (cmd != 0) {                               // wait until the card is not busy
+    uint32_t t0 = millis();
+    while (sdSpi.transfer(0xFF) != 0xFF) {
+      if (millis() - t0 > 500) return 0xFF;
+      vTaskDelay(1);
+    }
+  }
+  // Only CMD0 and CMD8 need a real CRC in SPI mode
+  const uint8_t frame[6] = { (uint8_t)(0x40 | cmd), (uint8_t)(arg >> 24), (uint8_t)(arg >> 16),
+                             (uint8_t)(arg >> 8), (uint8_t)arg,
+                             (uint8_t)(cmd == 0 ? 0x95 : cmd == 8 ? 0x87 : 0x01) };
+  for (int i = 0; i < 6; i++) sdSpi.transfer(frame[i]);
+  uint8_t r1 = 0xFF;
+  for (int i = 0; i < 10 && (r1 & 0x80); i++) r1 = sdSpi.transfer(0xFF);
+  return r1;
+}
+
+// Receives a data block after a successful command, then releases the card
+static bool sdReadData(uint8_t* out, size_t len) {
+  uint8_t token = 0xFF;
+  bool ok = sdWaitByte(token, 0xFF, 300) && token == 0xFE;
+  if (ok) {
+    sdSpi.transferBytes(NULL, out, len);
+    sdSpi.transfer(0xFF);                       // CRC, unused
+    sdSpi.transfer(0xFF);
+  }
+  sdRelease();
+  return ok;
+}
+
+static bool sdReadSector(uint32_t lba, uint8_t* out) {
+  if (sdCommand(17, sdBlockAddr ? lba : lba * 512, SD_SPI_HZ) != 0) { sdRelease(); return false; }
+  return sdReadData(out, 512);
+}
+
+// Initialises the card and returns its raw capacity in bytes
+static bool sdInitCard(uint64_t& capacity) {
+  const uint32_t slow = 400000;
+  sdSpi.beginTransaction(SPISettings(slow, MSBFIRST, SPI_MODE0));
+  digitalWrite(PIN_SD_CS, HIGH);
+  for (int i = 0; i < 10; i++) sdSpi.transfer(0xFF);    // 80 wake-up clocks
+  sdSpi.endTransaction();
+
+  uint8_t r1 = 0xFF;
+  for (int i = 0; i < 5 && r1 != 0x01; i++) { r1 = sdCommand(0, 0, slow); sdRelease(); }
+  if (r1 != 0x01) return false;                         // empty slot
+
+  bool v2 = false;
+  if (sdCommand(8, 0x1AA, slow) == 0x01) {
+    uint8_t r[4];
+    for (int i = 0; i < 4; i++) r[i] = sdSpi.transfer(0xFF);
+    v2 = (r[2] == 0x01 && r[3] == 0xAA);
+  }
+  sdRelease();
+
+  uint32_t t0 = millis();
+  do {                                                  // ACMD41 until the card leaves idle
+    sdCommand(55, 0, slow); sdRelease();
+    r1 = sdCommand(41, v2 ? 0x40000000UL : 0, slow); sdRelease();
+    if (r1 != 0) vTaskDelay(pdMS_TO_TICKS(10));
+  } while (r1 != 0 && millis() - t0 < 1500);
+  if (r1 != 0) return false;
+
+  sdBlockAddr = false;
+  if (v2) {
+    r1 = sdCommand(58, 0, slow);
+    uint8_t ocr[4];
+    for (int i = 0; i < 4; i++) ocr[i] = sdSpi.transfer(0xFF);
+    sdRelease();
+    if (r1 != 0) return false;
+    sdBlockAddr = (ocr[0] & 0x40) != 0;
+  }
+  if (!sdBlockAddr) {
+    r1 = sdCommand(16, 512, slow); sdRelease();
+    if (r1 != 0) return false;
+  }
+
+  uint8_t csd[16];
+  if (sdCommand(9, 0, slow) != 0) { sdRelease(); return false; }
+  if (!sdReadData(csd, sizeof(csd))) return false;
+  if ((csd[0] >> 6) == 1) {                             // CSD v2
+    uint32_t cSize = ((uint32_t)(csd[7] & 0x3F) << 16) | ((uint32_t)csd[8] << 8) | csd[9];
+    capacity = (uint64_t)(cSize + 1) * 524288ULL;
+  } else {                                              // CSD v1
+    uint32_t cSize = ((uint32_t)(csd[6] & 0x03) << 10) | ((uint32_t)csd[7] << 2) | (csd[8] >> 6);
+    unsigned mult = ((csd[9] & 0x03) << 1) | (csd[10] >> 7);
+    capacity = (uint64_t)(cSize + 1) << (mult + 2 + (csd[5] & 0x0F));
+  }
+  return true;
+}
+
+static void sdTask(void* arg) {
+  static uint8_t sector[512];
+  bool mounted = false;
+  pinMode(PIN_SD_CS, OUTPUT);
+  digitalWrite(PIN_SD_CS, HIGH);
+  sdSpi.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, -1);   // CS is driven by hand
+  gpio_pullup_en((gpio_num_t)PIN_SD_MISO);      // no floating line with an empty slot
+
+  for (;;) {
+    if (!storagePaused) {
+      if (!mounted) {
+        uint64_t capacity = 0;
+        if (sdInitCard(capacity)) {
+          mounted = true;
+          publishState(STORE_SD, ST_READING);
+          StoreInfo s = {};
+          s.state = ST_READY;
+          s.total = capacity;
+          if (probeDisk(sdReadSector, sector, s)) publishStore(STORE_SD, s);  // FAT32 scan can take seconds
+          else publishState(STORE_SD, ST_UNREADABLE);
+        }
+      } else if (!sdReadSector(0, sector)) {    // card pulled out
+        mounted = false;
+        publishState(STORE_SD, ST_NONE);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(3000));
+  }
+}
+
+static void startSdMonitor() {
+  if (PIN_SD_CS < 0 || PIN_SD_MOSI < 0 || PIN_SD_MISO < 0 || PIN_SD_SCK < 0) return;
+  xTaskCreatePinnedToCore(sdTask, "sd_mon", 6144, NULL, 1, NULL, 0);
 }
 
 // =====================================================================
@@ -464,8 +584,9 @@ static void mscProbe() {
   s.state = ST_READY;
   s.total = ((uint64_t)last + 1) * bs;
   if (bs == 512) {
+    static uint8_t scratch[512];
     StoreInfo v = s;
-    if (probeDisk(mscReadSector, v)) s = v;
+    if (probeDisk(mscReadSector, scratch, v)) s = v;
   }
   publishStore(STORE_USB, s);
 }

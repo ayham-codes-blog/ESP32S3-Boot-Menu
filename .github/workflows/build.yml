@@ -44,6 +44,9 @@ jobs:
         run: |
           arduino-cli compile \
             --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi \
+            --build-property "compiler.cpp.extra_flags=-Os -ffunction-sections -fdata-sections -DCORE_DEBUG_LEVEL=0" \
+            --build-property "compiler.c.extra_flags=-Os -ffunction-sections -fdata-sections -DCORE_DEBUG_LEVEL=0" \
+            --build-property "compiler.ldflags=-Wl,--gc-sections" \
             --output-dir ./build \
             ./Boot_Menu
 
@@ -64,3 +67,4 @@ jobs:
             ./build/Boot_Menu.ino.bin
             ./partitions.bin
             ./partitions.csv
+            

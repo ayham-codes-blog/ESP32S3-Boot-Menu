@@ -1,3 +1,4 @@
+#include <SPI.h>
 #include <LovyanGFX.hpp>
 #include <BleGamepad.h>
 #include <SPI.h>

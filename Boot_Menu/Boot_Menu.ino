@@ -1,4 +1,5 @@
 #include <LovyanGFX.hpp>
+#include <SPI.h>
 #include <BleGamepad.h>
 #include <SPI.h>
 #include <time.h>

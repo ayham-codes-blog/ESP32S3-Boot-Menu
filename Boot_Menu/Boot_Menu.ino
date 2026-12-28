@@ -1,5 +1,6 @@
-#include <LovyanGFX.hpp>
 #include <SPI.h>
+static SPIClass sdSpi(HSPI);
+#include <LovyanGFX.hpp>
 #include <BleGamepad.h>
 #include <SPI.h>
 #include <time.h>

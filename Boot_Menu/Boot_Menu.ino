@@ -1,4 +1,4 @@
-#include <SPI.h>
+// Boot_Menu/Boot_Menu.ino
 #include <LovyanGFX.hpp>
 #include <BleGamepad.h>
 #include <SPI.h>
@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "usb/usb_host.h"   // ESP-IDF USB host stack (GPIO19 = D-, GPIO20 = D+)
+#include "ps2.h"           // PS/2 keyboard and wheel mouse on GPIO 1/2 and 5/6
 
 // Types live up here so the Arduino auto-generated prototypes can see them
 enum NavCmd { NAV_UP, NAV_DOWN, NAV_LEFT, NAV_RIGHT, NAV_OK, NAV_BACK, NAV_CLOCK };
@@ -28,6 +29,7 @@ typedef bool (*SectorReader)(uint32_t lba, uint8_t* out512);
 struct BootEntry {
   char title[24];
   const esp_partition_t* part;   // NULL = built-in BLE pad
+  bool empty;                    // unused slot that keeps Browser on page 2
 };
 
 // =====================================================================
@@ -90,7 +92,40 @@ public:
   }
 };
 
-LGFX tft;
+LGFX lcd;
+// The UI is drawn into a PSRAM canvas so the mouse pointer can be moved without reading the panel.
+// Without PSRAM it draws straight to the panel and the pointer is hidden.
+static LGFX_Sprite canvas(&lcd);
+static lgfx::LovyanGFX* ui = &lcd;
+static bool uiDirty = true;
+int appMode = 0;
+static bool ps2PortB = false;        // PS/2 device on GPIO 5/6: Sega polling is disabled
+static bool mousePresent = false;
+static int mouseX = 160, mouseY = 120;
+
+static void present() {
+  static int oldX = -1, oldY = -1;
+  if (ui != &canvas) return;
+  bool show = mousePresent && appMode == 0;
+  int x = show ? mouseX : -1, y = show ? mouseY : -1;
+  if (!uiDirty && x == oldX && y == oldY) return;
+  lcd.startWrite();
+  if (uiDirty) {
+    canvas.pushSprite(0, 0);
+  } else if (oldX >= 0) {                       // restore what was under the old pointer
+    lcd.setClipRect(oldX, oldY, 9, 12);
+    canvas.pushSprite(0, 0);
+    lcd.clearClipRect();
+  }
+  if (show) {
+    lcd.fillTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_WHITE);
+    lcd.drawTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_BLACK);
+  }
+  lcd.endWrite();
+  oldX = x;
+  oldY = y;
+  uiDirty = false;
+}
 BleGamepad bleGamepad("PS1 & Sega BLE Pad", "Espressif", 100);
 
 // =====================================================================
@@ -790,8 +825,10 @@ void setPsxPinModes() {
   digitalWrite(PIN_PSX_CMD, HIGH);
 
   pinMode(PIN_SEGA_BA, INPUT_PULLUP);
-  pinMode(PIN_SEGA_CS, INPUT_PULLUP);
-  pinMode(PIN_SEGA_SEL, INPUT_PULLUP);
+  if (!ps2PortB) {
+    pinMode(PIN_SEGA_CS, INPUT_PULLUP);
+    pinMode(PIN_SEGA_SEL, INPUT_PULLUP);
+  }
 }
 
 void setSegaPinModes() {
@@ -911,7 +948,7 @@ int pollController() {
     padType = 1;
     return 1;
   }
-  if (trySegaPoll()) {
+  if (!ps2PortB && trySegaPoll()) {
     padType = 2;
     return 2;
   }
@@ -936,7 +973,6 @@ int16_t formatAxis(byte val) {
   return (int16_t)(diff * 258);
 }
 
-int appMode = 0;
 bool bleStarted = false;
 bool lastBleConn = false;
 bool screenSleeping = false;
@@ -980,6 +1016,7 @@ static void addEntry(const char* title, const esp_partition_t* p) {
   if (numEntries >= MAX_ENTRIES) return;
   snprintf(entries[numEntries].title, sizeof(entries[numEntries].title), "%s", title);
   entries[numEntries].part = p;
+  entries[numEntries].empty = false;
   numEntries++;
 }
 
@@ -1011,10 +1048,27 @@ void scanPartitions() {
     for (size_t k = 0; k < nKnown; k++)
       if (strcmp(p->label, KNOWN_APPS[k].label) == 0) known = true;
     bool hidden = labelIn(p->label, HIDDEN_LABELS, sizeof(HIDDEN_LABELS) / sizeof(HIDDEN_LABELS[0]));
-    if (!known && !hidden && p != running && partHasImage(p)) addEntry(p->label, p);
+    if (!known && !hidden && strcmp(p->label, "browser") != 0 && p != running && partHasImage(p)) addEntry(p->label, p);
     it = esp_partition_next(it);
   }
   esp_partition_iterator_release(it);
+
+  // Browser is always the first card of page 2
+  const esp_partition_t* br = esp_partition_find_first(
+      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "browser");
+  if (br != NULL && br != running && partHasImage(br)) {
+    while (numEntries < PER_PAGE) {             // blank filler if page 1 is not full
+      entries[numEntries] = BootEntry{};
+      entries[numEntries++].empty = true;
+    }
+    if (numEntries < MAX_ENTRIES) {
+      memmove(&entries[PER_PAGE + 1], &entries[PER_PAGE], (numEntries - PER_PAGE) * sizeof(BootEntry));
+      snprintf(entries[PER_PAGE].title, sizeof(entries[PER_PAGE].title), "Browser");
+      entries[PER_PAGE].part = br;
+      entries[PER_PAGE].empty = false;
+      numEntries++;
+    }
+  }
 }
 
 // =====================================================================
@@ -1066,28 +1120,29 @@ constexpr uint16_t C_BAD    = rgb(240, 80, 80);
 
 // Single-line text clipped to maxW pixels with a ".." tail. Uses the current font.
 static void drawFit(const char* text, int x, int y, int maxW, uint16_t fg, uint16_t bg) {
+  uiDirty = true;
   char buf[64];
   snprintf(buf, sizeof(buf), "%s", text);
   size_t n = strlen(buf);
-  if (tft.textWidth(buf) > maxW) {
+  if (ui->textWidth(buf) > maxW) {
     while (n > 0) {
       snprintf(buf + n - 1, sizeof(buf) - (n - 1), "..");
-      if (tft.textWidth(buf) <= maxW) break;
+      if (ui->textWidth(buf) <= maxW) break;
       n--;
     }
   }
-  tft.setTextColor(fg, bg);
-  tft.setCursor(x, y);
-  tft.print(buf);
+  ui->setTextColor(fg, bg);
+  ui->setCursor(x, y);
+  ui->print(buf);
 }
 
-static void useSmallFont() { tft.setFont(&fonts::Font0); tft.setTextSize(1); tft.setTextWrap(false); }
-static void useCardFont()  { tft.setFont(&fonts::Font2); tft.setTextSize(1); tft.setTextWrap(false); }
+static void useSmallFont() { ui->setFont(&fonts::Font0); ui->setTextSize(1); ui->setTextWrap(false); }
+static void useCardFont()  { ui->setFont(&fonts::Font2); ui->setTextSize(1); ui->setTextWrap(false); }
 
 static int pageOf(int idx) { return idx / PER_PAGE; }
 
 void drawHeader() {
-  tft.fillRect(0, 0, 320, 25, C_BG);
+  ui->fillRect(0, 0, 320, 25, C_BG);
   useCardFont();
   drawFit("ESP32-S3 BOOT MENU", 6, 4, 150, C_ACCENT, C_BG);
 
@@ -1104,8 +1159,8 @@ void drawHeader() {
   char ts[24];
   strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M", &tmv);
   useCardFont();
-  drawFit(ts, 314 - tft.textWidth(ts), 4, 130, C_TEXT, C_BG);
-  tft.drawFastHLine(4, 23, 312, C_BORDER);
+  drawFit(ts, 314 - ui->textWidth(ts), 4, 130, C_TEXT, C_BG);
+  ui->drawFastHLine(4, 23, 312, C_BORDER);
 }
 
 void drawCard(int idx) {
@@ -1115,23 +1170,23 @@ void drawCard(int idx) {
   int y = 28 + (slot % PER_COL) * 34;
   const int w = 154, h = 30;
 
-  tft.setClipRect(x, y, w, h);
-  tft.fillRect(x, y, w, h, C_BG);
-  if (idx < numEntries) {
+  ui->setClipRect(x, y, w, h);
+  ui->fillRect(x, y, w, h, C_BG);
+  if (idx < numEntries && !entries[idx].empty) {
     bool sel = (idx == selected);
     uint16_t bg = sel ? C_SEL : C_CARD;
-    tft.fillRoundRect(x, y, w, h, 6, bg);
-    tft.drawRoundRect(x, y, w, h, 6, sel ? C_ACCENT : C_BORDER);
-    if (sel) tft.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 5, C_ACCENT);
+    ui->fillRoundRect(x, y, w, h, 6, bg);
+    ui->drawRoundRect(x, y, w, h, 6, sel ? C_ACCENT : C_BORDER);
+    if (sel) ui->drawRoundRect(x + 1, y + 1, w - 2, h - 2, 5, C_ACCENT);
 
-    tft.fillRoundRect(x + 5, y + 6, 18, 18, 4, sel ? C_ACCENT : C_BORDER);
+    ui->fillRoundRect(x + 5, y + 6, 18, 18, 4, sel ? C_ACCENT : C_BORDER);
     useCardFont();
     char num[4];
     snprintf(num, sizeof(num), "%d", slot + 1);
-    drawFit(num, x + 14 - tft.textWidth(num) / 2, y + 7, 16, sel ? C_BG : C_TEXT, sel ? C_ACCENT : C_BORDER);
+    drawFit(num, x + 14 - ui->textWidth(num) / 2, y + 7, 16, sel ? C_BG : C_TEXT, sel ? C_ACCENT : C_BORDER);
     drawFit(entries[idx].title, x + 28, y + 7, w - 33, C_TEXT, bg);
   }
-  tft.clearClipRect();
+  ui->clearClipRect();
 }
 
 void drawGrid() {
@@ -1172,11 +1227,11 @@ static void drawStoreRow(StoreId id, int y) {
     color = C_WARN;
   }
 
-  tft.fillRect(0, y, 320, 17, C_BG);
+  ui->fillRect(0, y, 320, 17, C_BG);
   useSmallFont();
   drawFit(line, 5, y, 310, color, C_BG);
-  tft.fillRect(5, y + 11, 310, 4, C_CARD);
-  if (fill > 0) tft.fillRect(5, y + 11, fill, 4, fill > 279 ? C_BAD : C_OK);
+  ui->fillRect(5, y + 11, 310, 4, C_CARD);
+  if (fill > 0) ui->fillRect(5, y + 11, fill, 4, fill > 279 ? C_BAD : C_OK);
 }
 
 void drawStorage() {
@@ -1184,10 +1239,28 @@ void drawStorage() {
   drawStoreRow(STORE_USB, 186);
 }
 
+static bool ps2Keyboard() { return ps2_ports[0].kind == PS2_KEYBOARD || ps2_ports[1].kind == PS2_KEYBOARD; }
+
+// Page indicator, bottom right: "1/2" followed by one dot per page
+static int totalPages() { return (numEntries + 7) / 8; }
+static int indicatorX() { return 316 - (18 + 4 + 9 * totalPages()); }
+
+static void drawPageIndicator() {
+  int x = indicatorX();
+  char pg[24];
+  snprintf(pg, sizeof(pg), "%d/%d", pageOf(selected) + 1, totalPages());
+  drawFit(pg, x, 230, 18, C_TEXT, C_BG);
+  for (int i = 0; i < totalPages(); i++) {
+    int cx = x + 26 + i * 9;
+    if (i == pageOf(selected)) ui->fillCircle(cx, 233, 3, C_ACCENT);
+    else ui->drawCircle(cx, 233, 3, C_DIM);
+  }
+}
+
 // Footer: selected partition, input status, key hints
 void drawFooter() {
-  tft.fillRect(0, 204, 320, 36, C_BG);
-  tft.drawFastHLine(4, 204, 312, C_BORDER);
+  ui->fillRect(0, 204, 320, 36, C_BG);
+  ui->drawFastHLine(4, 204, 312, C_BORDER);
   useSmallFont();
 
   char line[64];
@@ -1199,16 +1272,18 @@ void drawFooter() {
 
   const char* pad = (padType == 1) ? "Pad: PS1/Wireless" : (padType == 2) ? "Pad: Sega 6B" : "Pad: none";
   drawFit(pad, 5, 219, 150, padType ? C_OK : C_WARN, C_BG);
-  drawFit(kbConnected ? "Keyboard: USB" : "Keyboard: none", 162, 219, 153, kbConnected ? C_OK : C_DIM, C_BG);
+  drawFit(kbConnected ? "Keyboard: USB" : ps2Keyboard() ? "Keyboard: PS/2" : "Keyboard: none", 162, 219, 153,
+          (kbConnected || ps2Keyboard()) ? C_OK : C_DIM, C_BG);
   drawFit("Move:D-pad/WASD  Boot:X/Enter  Clock:SEL/T", 5, 230, 310, C_DIM, C_BG);
+  drawPageIndicator();
 }
 
 void drawMenuScreen() {
   screenSleeping = false;
   editingClock = false;
   storagePaused = false;
-  tft.setBrightness(220);
-  tft.fillScreen(C_BG);
+  lcd.setBrightness(220);
+  ui->fillScreen(C_BG);
   drawHeader();
   drawGrid();
   drawStorage();
@@ -1229,10 +1304,10 @@ static int daysInMonth(int y, int m) {
 
 static void drawBox(int x, int y, int w, const char* text, bool sel) {
   uint16_t bg = sel ? C_ACCENT : C_BG;
-  tft.fillRoundRect(x, y, w, 24, 4, bg);
-  tft.drawRoundRect(x, y, w, 24, 4, sel ? C_ACCENT : C_BORDER);
+  ui->fillRoundRect(x, y, w, 24, 4, bg);
+  ui->drawRoundRect(x, y, w, 24, 4, sel ? C_ACCENT : C_BORDER);
   useCardFont();
-  drawFit(text, x + (w - tft.textWidth(text)) / 2, y + 4, w - 4, sel ? C_BG : C_TEXT, bg);
+  drawFit(text, x + (w - ui->textWidth(text)) / 2, y + 4, w - 4, sel ? C_BG : C_TEXT, bg);
 }
 
 static void drawEditorFields() {
@@ -1259,8 +1334,8 @@ void openClockEditor() {
   edField = 0;
   editingClock = true;
 
-  tft.fillRoundRect(12, 40, 296, 160, 8, C_CARD);
-  tft.drawRoundRect(12, 40, 296, 160, 8, C_ACCENT);
+  ui->fillRoundRect(12, 40, 296, 160, 8, C_CARD);
+  ui->drawRoundRect(12, 40, 296, 160, 8, C_ACCENT);
   useCardFont();
   drawFit("Set Date & Time", 24, 48, 270, C_ACCENT, C_CARD);
   useSmallFont();
@@ -1303,49 +1378,50 @@ static void editorNav(NavCmd c) {
 }
 
 void drawBleScreen(bool keepAwake) {
+  uiDirty = true;
   screenSleeping = false;
   useSmallFont();
   bleWakeTimer = millis();
-  tft.setBrightness(140);
-  tft.fillScreen(TFT_BLACK);
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setCursor(20, 18);
-  tft.println("PS1 & SEGA BLE PAD");
-  tft.drawFastHLine(20, 44, 280, TFT_DARKGREY);
+  lcd.setBrightness(140);
+  ui->fillScreen(TFT_BLACK);
+  ui->setTextSize(2);
+  ui->setTextColor(TFT_CYAN, TFT_BLACK);
+  ui->setCursor(20, 18);
+  ui->println("PS1 & SEGA BLE PAD");
+  ui->drawFastHLine(20, 44, 280, TFT_DARKGREY);
 
   bool connected = bleGamepad.isConnected();
   lastBleConn = connected;
   lastPadType = padType;
 
-  tft.setCursor(20, 72);
-  tft.setTextColor(connected ? TFT_GREEN : TFT_ORANGE, TFT_BLACK);
-  tft.println(connected ? "BT: CONNECTED" : "BT: Pairing / Waiting...");
+  ui->setCursor(20, 72);
+  ui->setTextColor(connected ? TFT_GREEN : TFT_ORANGE, TFT_BLACK);
+  ui->println(connected ? "BT: CONNECTED" : "BT: Pairing / Waiting...");
 
-  tft.setCursor(20, 104);
+  ui->setCursor(20, 104);
   if (padType == 1) {
-    tft.setTextColor(TFT_GREEN, TFT_BLACK);
-    tft.println("Pad: PS1 / WIRELESS");
+    ui->setTextColor(TFT_GREEN, TFT_BLACK);
+    ui->println("Pad: PS1 / WIRELESS");
   } else if (padType == 2) {
-    tft.setTextColor(TFT_GREEN, TFT_BLACK);
-    tft.println("Pad: SEGA 6-BUTTON");
+    ui->setTextColor(TFT_GREEN, TFT_BLACK);
+    ui->println("Pad: SEGA 6-BUTTON");
   } else {
-    tft.setTextColor(TFT_RED, TFT_BLACK);
-    tft.println("Pad: NOT DETECTED");
+    ui->setTextColor(TFT_RED, TFT_BLACK);
+    ui->println("Pad: NOT DETECTED");
   }
 
-  tft.setTextSize(1);
-  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-  tft.setCursor(20, 148);
-  tft.println(keepAwake ? "Screen stays ON (SEL/MODE+X to sleep)" : "Screen sleeps in 3s to save battery...");
+  ui->setTextSize(1);
+  ui->setTextColor(TFT_YELLOW, TFT_BLACK);
+  ui->setCursor(20, 148);
+  ui->println(keepAwake ? "Screen stays ON (SEL/MODE+X to sleep)" : "Screen sleeps in 3s to save battery...");
 
-  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  tft.setCursor(20, 185);
-  tft.println("PS1: SEL+TRIANGLE | Sega: MODE+X -> Screen");
-  tft.setCursor(20, 202);
-  tft.println("PS1: SEL+ST+L1+R1 | Sega: ST+MODE+A+C -> Menu");
-  tft.setCursor(20, 219);
-  tft.println("USB keyboard: Esc -> Menu");
+  ui->setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  ui->setCursor(20, 185);
+  ui->println("PS1: SEL+TRIANGLE | Sega: MODE+X -> Screen");
+  ui->setCursor(20, 202);
+  ui->println("PS1: SEL+ST+L1+R1 | Sega: ST+MODE+A+C -> Menu");
+  ui->setCursor(20, 219);
+  ui->println("USB keyboard: Esc -> Menu");
 }
 
 void enterBleMode() {
@@ -1364,7 +1440,7 @@ void enterBleMode() {
 }
 
 void bootSlot(int idx) {
-  if (idx < 0 || idx >= numEntries) return;
+  if (idx < 0 || idx >= numEntries || entries[idx].empty) return;
 
   if (entries[idx].part == NULL) {
     enterBleMode();
@@ -1372,13 +1448,14 @@ void bootSlot(int idx) {
   }
 
   const esp_partition_t* part = entries[idx].part;
-  tft.setBrightness(220);
-  tft.fillScreen(C_BG);
+  lcd.setBrightness(220);
+  ui->fillScreen(C_BG);
   useCardFont();
   char line[48];
   snprintf(line, sizeof(line), "Booting %s", entries[idx].title);
   drawFit(line, 20, 105, 280, C_OK, C_BG);
   clockSave();                              // best baseline for the next start
+  present();
   delay(300);
 
   esp_err_t err = esp_ota_set_boot_partition(part);
@@ -1387,13 +1464,14 @@ void bootSlot(int idx) {
   } else {
     snprintf(line, sizeof(line), "OTA Err: 0x%X", (unsigned)err);
     drawFit(line, 20, 135, 280, C_BAD, C_BG);
+    present();
     delay(2500);
     drawMenuScreen();
   }
 }
 
 static void selectIndex(int idx) {
-  if (idx == selected || idx < 0 || idx >= numEntries) return;
+  if (idx == selected || idx < 0 || idx >= numEntries || entries[idx].empty) return;
   int old = selected;
   selected = idx;
   if (pageOf(old) != pageOf(selected)) {
@@ -1414,6 +1492,7 @@ void handleNav(NavCmd c) {
   int slot = selected - first;
   int colStart = first + (slot / PER_COL) * PER_COL;
   int colCount = min(PER_COL, numEntries - colStart);
+  while (colCount > 1 && entries[colStart + colCount - 1].empty) colCount--;
   int row = selected - colStart;
 
   switch (c) {
@@ -1422,20 +1501,32 @@ void handleNav(NavCmd c) {
     case NAV_RIGHT: {
       int t = selected + PER_COL;
       if (slot < PER_COL) {                         // left -> right column
-        if (first + PER_COL < numEntries) selectIndex(min(t, numEntries - 1));
+        int to = min(t, numEntries - 1);
+        while (to > first + PER_COL && entries[to].empty) to--;
+        if (to >= first + PER_COL) selectIndex(to);
       } else if (first + PER_PAGE < numEntries) {   // next page
         selectIndex(min(t, numEntries - 1));
       }
       break;
     }
-    case NAV_LEFT:  selectIndex(selected - PER_COL); break;   // ignored at the first column
+    case NAV_LEFT: {
+      int to = selected - PER_COL;
+      while (to > 0 && entries[to].empty) to--;
+      selectIndex(to);
+      break;
+    }   // ignored at the first column
     case NAV_OK:    manualWake = false; bootSlot(selected); break;
     case NAV_CLOCK: openClockEditor(); break;
     default: break;
   }
 }
 
-// USB keyboard: arrows/WASD move, Enter/Space boot, 1-8 jump+boot, T clock, Esc back
+static void showPage(int page) {
+  if (page < 0 || page >= totalPages()) return;
+  selectIndex(page * PER_PAGE);
+}
+
+// USB or PS/2 keyboard (HID usage codes): PgUp/PgDn pages, arrows/WASD move, Enter/Space boot, 1-8 jump+boot, T clock, Esc back
 void handleKey(uint8_t k) {
   if (appMode != 0) {
     if (k == 0x29) { appMode = 0; drawMenuScreen(); }
@@ -1447,6 +1538,8 @@ void handleKey(uint8_t k) {
   else if (k == 0x4F || k == 0x07) handleNav(NAV_RIGHT);
   else if (k == 0x28 || k == 0x58 || k == 0x2C) handleNav(NAV_OK);
   else if (k == 0x29) handleNav(NAV_BACK);
+  else if (k == 0x4B && !editingClock) showPage(pageOf(selected) - 1);   // PgUp
+  else if (k == 0x4E && !editingClock) showPage(pageOf(selected) + 1);   // PgDn
   else if (k == 0x17) { if (!editingClock) handleNav(NAV_CLOCK); }
   else if (k >= 0x1E && k <= 0x25 && !editingClock) {          // 1..8 on the current page
     int idx = pageOf(selected) * PER_PAGE + (k - 0x1E);
@@ -1454,6 +1547,26 @@ void handleKey(uint8_t k) {
       selectIndex(idx);
       manualWake = false;
       bootSlot(idx);
+    }
+  }
+}
+
+static void handlePs2() {
+  static uint8_t buttons = 0;
+  ps2_event_t e;
+  while (ps2_poll(&e)) {
+    if (e.type == PS2_EV_KEY) { handleKey(e.hid); continue; }
+    mousePresent = true;
+    mouseX = constrain(mouseX + e.dx, 0, 319);
+    mouseY = constrain(mouseY + e.dy, 0, 239);
+    bool clicked = (e.buttons & 1) && !(buttons & 1);
+    buttons = e.buttons;
+    if (appMode != 0 || editingClock) continue;
+    if (e.wheel) showPage(pageOf(selected) + e.wheel);
+    if (clicked && mouseY >= 224 && mouseX >= indicatorX() - 4) {
+      int dot = mouseX - (indicatorX() + 22);       // dots are 9 px apart
+      if (dot >= 0 && dot / 9 < totalPages()) showPage(dot / 9);
+      else showPage((pageOf(selected) + 1) % totalPages());   // the "1/2" text cycles
     }
   }
 }
@@ -1480,13 +1593,22 @@ static void handlePadMenu() {
 }
 
 void setup() {
-  tft.init();
-  tft.setRotation(3);
+  lcd.init();
+  lcd.setRotation(3);
+  canvas.setPsram(true);
+  canvas.setColorDepth(16);
+  if (canvas.createSprite(320, 240) != nullptr) ui = &canvas;
   clockRestore();
+  delay(400);                                  // PS/2 devices need a moment after power-on
+  int ps2a = ps2_init_port(0, 1, 2);
+  int ps2b = ps2_init_port(1, 5, 6);
+  ps2PortB = ps2b != PS2_NONE;
+  mousePresent = ps2a == PS2_MOUSE || ps2b == PS2_MOUSE;
   pollController();
   lastPadType = padType;
   scanPartitions();
   drawMenuScreen();
+  present();
   startUsbHost();
   startSdMonitor();
 }
@@ -1498,6 +1620,8 @@ void loop() {
 
   uint8_t key;
   while (kbQueue && xQueueReceive(kbQueue, &key, 0) == pdTRUE) handleKey(key);
+  handlePs2();
+  present();
 
   if (appMode == 0) {
     if (currentPad > 0) handlePadMenu();
@@ -1517,13 +1641,14 @@ void loop() {
         drawStorage();
       }
     }
+    present();
     delay(20);
   } else {
     bool bleNow = bleGamepad.isConnected();
 
     if (!screenSleeping && !manualWake && (millis() - bleWakeTimer > 3000)) {
       screenSleeping = true;
-      tft.setBrightness(0);
+      lcd.setBrightness(0);
     }
 
     if (currentPad != lastPadType || bleNow != lastBleConn) {
@@ -1543,7 +1668,7 @@ void loop() {
       } else {
         manualWake = false;
         screenSleeping = true;
-        tft.setBrightness(0);
+        lcd.setBrightness(0);
       }
     }
 

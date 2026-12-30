@@ -1,10 +1,14 @@
 // Boot_Menu/Boot_Menu.ino
-#include <SPI.h>
+#include <SPI.h>           // must stay above LovyanGFX (SPIClass on core 3.1.1)
 #include <LovyanGFX.hpp>
 #include <BleGamepad.h>
 #include <time.h>
 #include <sys/time.h>
+// 0 = this sketch never reads or writes NVS; the clock survives soft reboots only.
+#define BOOT_CLOCK_NVS 0
+#if BOOT_CLOCK_NVS
 #include "nvs.h"
+#endif
 #include "driver/gpio.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -103,25 +107,44 @@ static bool ps2PortB = false;        // PS/2 device on GPIO 5/6: Sega polling is
 static bool mousePresent = false;
 static int mouseX = 160, mouseY = 120;
 
+// Flicker-free pointer: it is composed into the canvas, only the changed rectangles are pushed,
+// then the pixels under it are put back, so the canvas never keeps a pointer.
+constexpr int CUR_W = 8, CUR_H = 11;
+
+static void pushRegion(int x, int y) {
+  lcd.setClipRect(x, y, CUR_W, CUR_H);
+  canvas.pushSprite(0, 0);
+  lcd.clearClipRect();
+}
+
 static void present() {
   static int oldX = -1, oldY = -1;
+  static uint16_t under[CUR_W * CUR_H];
   if (ui != &canvas) return;
   bool show = mousePresent && appMode == 0;
   int x = show ? mouseX : -1, y = show ? mouseY : -1;
   if (!uiDirty && x == oldX && y == oldY) return;
+
+  if (show) {
+    for (int j = 0; j < CUR_H; j++)
+      for (int i = 0; i < CUR_W; i++) under[j * CUR_W + i] = canvas.readPixel(x + i, y + j);
+    canvas.fillTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_WHITE);
+    canvas.drawTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_BLACK);
+  }
+
   lcd.startWrite();
   if (uiDirty) {
     canvas.pushSprite(0, 0);
-  } else if (oldX >= 0) {                       // restore what was under the old pointer
-    lcd.setClipRect(oldX, oldY, 9, 12);
-    canvas.pushSprite(0, 0);
-    lcd.clearClipRect();
-  }
-  if (show) {
-    lcd.fillTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_WHITE);
-    lcd.drawTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_BLACK);
+  } else {
+    if (oldX >= 0) pushRegion(oldX, oldY);      // erases the old pointer
+    if (show) pushRegion(x, y);                 // draws the new one
   }
   lcd.endWrite();
+
+  if (show) {
+    for (int j = 0; j < CUR_H; j++)
+      for (int i = 0; i < CUR_W; i++) canvas.drawPixel(x + i, y + j, under[j * CUR_W + i]);
+  }
   oldX = x;
   oldY = y;
   uiDirty = false;
@@ -977,7 +1000,6 @@ bool bleStarted = false;
 bool lastBleConn = false;
 bool screenSleeping = false;
 bool manualWake = false;
-bool lastKbConn = false;
 unsigned long bleWakeTimer = 0;
 
 constexpr int MAX_ENTRIES = 16;   // ESP32 allows at most 16 OTA app slots
@@ -1084,20 +1106,24 @@ static void clockSetSystem(time_t t) {
 }
 
 static void clockSave() {
+#if BOOT_CLOCK_NVS
   nvs_handle_t h;
   if (nvs_open("boot_clk", NVS_READWRITE, &h) != ESP_OK) return;
   if (nvs_set_i64(h, "epoch", (int64_t)time(NULL)) == ESP_OK) nvs_commit(h);
   nvs_close(h);
+#endif
 }
 
 static void clockRestore() {
   if (time(NULL) >= CLOCK_MIN_VALID) return;        // RTC kept the time over a soft reboot
   int64_t saved = 0;
+#if BOOT_CLOCK_NVS
   nvs_handle_t h;
   if (nvs_open("boot_clk", NVS_READONLY, &h) == ESP_OK) {
     nvs_get_i64(h, "epoch", &saved);
     nvs_close(h);
   }
+#endif
   clockSetSystem(saved >= CLOCK_MIN_VALID ? (time_t)saved : CLOCK_DEFAULT);
 }
 
@@ -1240,6 +1266,8 @@ void drawStorage() {
 }
 
 static bool ps2Keyboard() { return ps2_ports[0].kind == PS2_KEYBOARD || ps2_ports[1].kind == PS2_KEYBOARD; }
+static bool ps2Mouse()    { return ps2_ports[0].kind == PS2_MOUSE || ps2_ports[1].kind == PS2_MOUSE; }
+static int  inputState()  { return (kbConnected ? 1 : 0) | (ps2Keyboard() ? 2 : 0) | (ps2Mouse() ? 4 : 0); }
 
 // Page indicator, bottom right: "1/2" followed by one dot per page
 static int totalPages() { return (numEntries + 7) / 8; }
@@ -1271,9 +1299,10 @@ void drawFooter() {
   drawFit(line, 5, 208, 310, C_ACCENT, C_BG);
 
   const char* pad = (padType == 1) ? "Pad: PS1/Wireless" : (padType == 2) ? "Pad: Sega 6B" : "Pad: none";
-  drawFit(pad, 5, 219, 150, padType ? C_OK : C_WARN, C_BG);
-  drawFit(kbConnected ? "Keyboard: USB" : ps2Keyboard() ? "Keyboard: PS/2" : "Keyboard: none", 162, 219, 153,
+  drawFit(pad, 5, 219, 108, padType ? C_OK : C_WARN, C_BG);
+  drawFit(kbConnected ? "KB: USB" : ps2Keyboard() ? "KB: PS/2" : "KB: none", 122, 219, 72,
           (kbConnected || ps2Keyboard()) ? C_OK : C_DIM, C_BG);
+  drawFit(ps2Mouse() ? "Mouse: PS/2" : "Mouse: none", 202, 219, 113, ps2Mouse() ? C_OK : C_DIM, C_BG);
   drawFit("Move:D-pad/WASD  Boot:X/Enter  Clock:SEL/T", 5, 230, 310, C_DIM, C_BG);
   drawPageIndicator();
 }
@@ -1551,24 +1580,98 @@ void handleKey(uint8_t k) {
   }
 }
 
+// ps2.h reports left/right only; the middle button is still in the packet just decoded
+static uint8_t ps2Middle() {
+  for (int i = 0; i < 2; i++)
+    if (ps2_ports[i].kind == PS2_MOUSE && (ps2_ports[i].pkt[0] & 0x04)) return 0x04;
+  return 0;
+}
+
+static void editorMouse(uint8_t pressed, int wheel) {
+  if (wheel && edField < 5) editorNav(wheel < 0 ? NAV_UP : NAV_DOWN);
+  if (!editingClock) return;
+  if (pressed & 0x02) { editorNav(NAV_BACK); return; }
+  if (!(pressed & 0x01) || ui != &canvas) return;
+
+  static const int xs[5] = { 24, 94, 138, 196, 252 };
+  static const int ws[5] = { 60, 36, 36, 36, 36 };
+  if (mouseY >= 100 && mouseY < 124) {
+    for (int i = 0; i < 5; i++)
+      if (mouseX >= xs[i] && mouseX < xs[i] + ws[i]) { edField = i; drawEditorFields(); }
+  } else if (mouseY >= 144 && mouseY < 168) {
+    if (mouseX >= 64 && mouseX < 144) closeClockEditor(true);
+    else if (mouseX >= 176 && mouseX < 256) closeClockEditor(false);
+  }
+}
+
+// Left click: select a card, click it again to boot. Page dots and "1/2" work too.
+static void menuClick() {
+  if (mouseY >= 224 && mouseX >= indicatorX() - 4) {
+    int dot = mouseX - (indicatorX() + 22);       // dots are 9 px apart
+    if (dot >= 0 && dot / 9 < totalPages()) showPage(dot / 9);
+    else showPage((pageOf(selected) + 1) % totalPages());
+    return;
+  }
+  if (mouseY < 28 || mouseY >= 28 + PER_COL * 34 || (mouseY - 28) % 34 >= 30) return;
+  int col;
+  if (mouseX >= 4 && mouseX < 158) col = 0;
+  else if (mouseX >= 162 && mouseX < 316) col = 1;
+  else return;
+  int idx = pageOf(selected) * PER_PAGE + col * PER_COL + (mouseY - 28) / 34;
+  if (idx >= numEntries || entries[idx].empty) return;
+  if (idx != selected) { selectIndex(idx); return; }
+  manualWake = false;
+  bootSlot(idx);
+}
+
 static void handlePs2() {
   static uint8_t buttons = 0;
+  static uint32_t lastWheel = 0;
   ps2_event_t e;
   while (ps2_poll(&e)) {
     if (e.type == PS2_EV_KEY) { handleKey(e.hid); continue; }
+    uint8_t now = e.buttons | ps2Middle();
+    uint8_t pressed = now & ~buttons;             // edge triggered
+    buttons = now;
     mousePresent = true;
     mouseX = constrain(mouseX + e.dx, 0, 319);
     mouseY = constrain(mouseY + e.dy, 0, 239);
-    bool clicked = (e.buttons & 1) && !(buttons & 1);
-    buttons = e.buttons;
-    if (appMode != 0 || editingClock) continue;
-    if (e.wheel) showPage(pageOf(selected) + e.wheel);
-    if (clicked && mouseY >= 224 && mouseX >= indicatorX() - 4) {
-      int dot = mouseX - (indicatorX() + 22);       // dots are 9 px apart
-      if (dot >= 0 && dot / 9 < totalPages()) showPage(dot / 9);
-      else showPage((pageOf(selected) + 1) % totalPages());   // the "1/2" text cycles
+    if (appMode != 0) continue;
+    if (editingClock) { editorMouse(pressed, e.wheel); continue; }
+    if (e.wheel && millis() - lastWheel >= 200) {
+      lastWheel = millis();
+      showPage(pageOf(selected) + e.wheel);
     }
+    if (ui != &canvas) continue;                  // no pointer without PSRAM
+    if (pressed & 0x04) openClockEditor();
+    else if (pressed & 0x02) showPage((pageOf(selected) + 1) % totalPages());
+    else if (pressed & 0x01) menuClick();
   }
+}
+
+// Hot-plug, one port per second and only while both lines are quiet.
+// GPIO 5/6 is shared with the Sega pad, so that port is re-probed only if PS/2 was there at boot.
+static void ps2Hotplug() {
+  static uint32_t lastProbe = 0;
+  static uint8_t port = 0, misses[2] = { 0, 0 };
+  if (millis() - lastProbe < 1000) return;
+  int64_t us = esp_timer_get_time();
+  if (us - ps2_ports[0].last_us < 1000000 || us - ps2_ports[1].last_us < 1000000) return;
+  lastProbe = millis();
+  port ^= 1;
+  if (port == 1 && !ps2PortB) return;
+
+  ps2_port_t* p = &ps2_ports[port];
+  if (p->kind == PS2_NONE) {
+    ps2_init_port(port, port ? 5 : 1, port ? 6 : 2);
+  } else if (ps2_send(p, 0xF4)) {                 // "enable" is ACKed by keyboards and mice
+    misses[port] = 0;
+    p->pkt_n = 0;
+  } else if (++misses[port] >= 2) {
+    misses[port] = 0;
+    ps2_release(p);
+  }
+  mousePresent = ps2Mouse();
 }
 
 static void handlePadMenu() {
@@ -1616,11 +1719,13 @@ void setup() {
 void loop() {
   static uint32_t lastStoreGen = 0;
   static time_t lastMinute = 0;
+  static int lastInput = -1;
   int currentPad = pollController();
 
   uint8_t key;
   while (kbQueue && xQueueReceive(kbQueue, &key, 0) == pdTRUE) handleKey(key);
   handlePs2();
+  if (appMode == 0) ps2Hotplug();
   present();
 
   if (appMode == 0) {
@@ -1631,9 +1736,9 @@ void loop() {
     if (minute != lastMinute) { lastMinute = minute; drawHeader(); }
 
     if (!editingClock) {                        // don't paint over the overlay
-      if (currentPad != lastPadType || kbConnected != lastKbConn) {
+      if (currentPad != lastPadType || inputState() != lastInput) {
         lastPadType = currentPad;
-        lastKbConn = kbConnected;
+        lastInput = inputState();
         drawFooter();
       }
       if (storeGen != lastStoreGen) {

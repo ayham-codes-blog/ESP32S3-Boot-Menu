@@ -1,5 +1,5 @@
-// Boot_Menu/ps2.h  (identical copy of browser/main/ps2.h)
-// Two-port PS/2 host: auto-detects keyboard or wheel mouse at start-up. Header only, C and C++.
+// Boot_Menu/ps2.h
+// Two-port PS/2 host: keyboard + wheel mouse, strict packet framing, mouse hot-plug. Header only, C and C++.
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -15,6 +15,8 @@ enum { PS2_EV_KEY = 1, PS2_EV_MOUSE = 2 };
 #define PS2_MOD_SHIFT 1
 #define PS2_MOD_CTRL  2
 #define PS2_MOD_ALT   4
+#define PS2_GAP_MS    15      // longest pause allowed inside one mouse packet
+#define PS2_PROBE_MS  1500    // idle time between hot-plug checks
 
 typedef struct {
     uint8_t type;
@@ -23,13 +25,16 @@ typedef struct {
     uint8_t mods;
     int     dx, dy;   // screen direction: +dy is down
     int     wheel;    // +1 = scroll down
-    uint8_t buttons;  // bit0 left, bit1 right
+    uint8_t buttons;  // bit0 left, bit1 right, bit2 middle
 } ps2_event_t;
 
 typedef struct {
     gpio_num_t clk, data;
     uint8_t kind, packet_len, pkt[4], pkt_n;
     uint8_t brk, ext, mods, caps;
+    uint8_t armed, id, misses, last_byte, announce;
+    uint32_t rx_ms, pkt_ms, check_ms, due_ms;
+    volatile uint32_t qms[64];          // arrival time of each queued byte
     volatile uint8_t q[64], head, tail;
     volatile uint8_t bit, shift, ones, tx_on, tx_byte, tx_parity;
     volatile int64_t last_us;
@@ -64,7 +69,11 @@ static void IRAM_ATTR ps2_isr(void *arg) {
         p->bit++;
     } else {
         uint8_t next = (p->head + 1) & 63;
-        if (d && (p->ones & 1) && next != p->tail) { p->q[p->head] = p->shift; p->head = next; }
+        if (d && (p->ones & 1) && next != p->tail) {
+            p->q[p->head] = p->shift;
+            p->qms[p->head] = (uint32_t)(now / 1000);
+            p->head = next;
+        }
         p->bit = 0;
     }
 }
@@ -74,12 +83,24 @@ static int ps2_read(ps2_port_t *p, int timeout_ms) {
     do {
         if (p->tail != p->head) {
             uint8_t b = p->q[p->tail];
+            p->rx_ms = p->qms[p->tail];
             p->tail = (p->tail + 1) & 63;
             return b;
         }
         if (timeout_ms) vTaskDelay(1);
     } while (esp_timer_get_time() < end);
     return -1;
+}
+
+static uint32_t ps2_now(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+// Reads until "want" arrives, skipping stray movement bytes
+static int ps2_expect(ps2_port_t *p, int want, int timeout_ms) {
+    uint32_t start = ps2_now();
+    do {
+        if (ps2_read(p, 10) == want) return 1;
+    } while (ps2_now() - start < (uint32_t)timeout_ms);
+    return 0;
 }
 
 static int ps2_send(ps2_port_t *p, uint8_t b) {
@@ -96,7 +117,7 @@ static int ps2_send(ps2_port_t *p, uint8_t b) {
     gpio_set_level(p->clk, 1);
     for (int i = 0; i < 5 && p->tx_on; i++) vTaskDelay(pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1);
     if (p->tx_on) { p->tx_on = 0; gpio_set_level(p->data, 1); return 0; }
-    return ps2_read(p, 60) == 0xFA;
+    return ps2_expect(p, 0xFA, 60);
 }
 
 static void ps2_release(ps2_port_t *p) {
@@ -104,9 +125,47 @@ static void ps2_release(ps2_port_t *p) {
     gpio_reset_pin(p->clk);
     gpio_reset_pin(p->data);
     p->kind = PS2_NONE;
+    p->armed = 0;
 }
 
-// Returns PS2_NONE / PS2_KEYBOARD / PS2_MOUSE. Pins are released again if nothing answers.
+// Full reset, IntelliMouse knock and data reporting on. Returns 1 on success.
+static int ps2_setup_mouse(ps2_port_t *p) {
+    if (!ps2_send(p, 0xFF) || !ps2_expect(p, 0xAA, 900)) return 0;
+    ps2_expect(p, 0x00, 100);
+    static const uint8_t knock[3] = { 200, 100, 80 };
+    int ok = 1;
+    for (int i = 0; i < 3; i++) ok = ok && ps2_send(p, 0xF3) && ps2_send(p, knock[i]);
+    if (!ps2_send(p, 0xF2)) return 0;
+    int id = ps2_read(p, 50);
+    p->id = (ok && (id == 3 || id == 4)) ? (uint8_t)id : 0;
+    p->packet_len = p->id ? 4 : 3;
+    ps2_send(p, 0xF3);
+    ps2_send(p, 100);
+    if (!ps2_send(p, 0xF4)) return 0;
+    p->head = p->tail = 0;
+    p->pkt_n = p->misses = p->last_byte = 0;
+    p->rx_ms = ps2_now();
+    p->kind = PS2_MOUSE;
+    return 1;
+}
+
+static int ps2_identify(ps2_port_t *p) {
+    if (!ps2_send(p, 0xF5) || !ps2_send(p, 0xF2)) return PS2_NONE;
+    int id = ps2_read(p, 40);
+    if (id == 0xAB || id == 0xAC) {
+        ps2_read(p, 40);
+        ps2_send(p, 0xF4);
+        p->head = p->tail = 0;
+        p->kind = PS2_KEYBOARD;
+    } else {
+        ps2_setup_mouse(p);
+    }
+    return p->kind;
+}
+
+// Returns PS2_NONE / PS2_KEYBOARD / PS2_MOUSE.
+// Port 0 stays armed when empty so a mouse can be plugged in later.
+// Port 1 is released when empty, because GPIO 5/6 are shared with the Sega pad.
 static int ps2_init_port(int idx, int data_pin, int clk_pin) {
     ps2_port_t *p = &ps2_ports[idx];
     memset((void *)p, 0, sizeof(*p));
@@ -124,23 +183,44 @@ static int ps2_init_port(int idx, int data_pin, int clk_pin) {
     gpio_set_intr_type(p->clk, GPIO_INTR_NEGEDGE);
     gpio_isr_handler_add(p->clk, ps2_isr, p);
     gpio_intr_enable(p->clk);
+    p->armed = 1;
 
-    if (!ps2_send(p, 0xF5) || !ps2_send(p, 0xF2)) { ps2_release(p); return PS2_NONE; }
-    int id = ps2_read(p, 40);
-    if (id == 0xAB || id == 0xAC) {
-        ps2_read(p, 40);
-        p->kind = PS2_KEYBOARD;
-    } else {
-        p->kind = PS2_MOUSE;
-        static const uint8_t magic[3] = { 200, 100, 80 };   // unlocks the wheel
-        for (int i = 0; i < 3; i++) { ps2_send(p, 0xF3); ps2_send(p, magic[i]); }
-        ps2_send(p, 0xF2);
-        p->packet_len = ps2_read(p, 40) == 3 ? 4 : 3;
-        ps2_send(p, 0xF3); ps2_send(p, 100);
-    }
-    ps2_send(p, 0xF4);
-    p->head = p->tail = 0;
+    if (ps2_identify(p) == PS2_NONE && idx != 0) ps2_release(p);
     return p->kind;
+}
+
+static int ps2_mouse_connected(void) {
+    return ps2_ports[0].kind == PS2_MOUSE || ps2_ports[1].kind == PS2_MOUSE;
+}
+
+static int ps2_keyboard_connected(void) {
+    return ps2_ports[0].kind == PS2_KEYBOARD || ps2_ports[1].kind == PS2_KEYBOARD;
+}
+
+// Hot-plug. An empty socket reads low (22k pull-downs), so checking it costs nothing.
+static void ps2_service(ps2_port_t *p) {
+    if (!p->armed || p->kind == PS2_KEYBOARD) return;
+    uint32_t now = ps2_now();
+    if (p->kind == PS2_MOUSE) {
+        if (now - p->rx_ms < PS2_PROBE_MS || now - p->check_ms < PS2_PROBE_MS) return;
+        p->check_ms = now;
+        if (gpio_get_level(p->clk) && ps2_send(p, 0xF2)) {
+            int id = ps2_read(p, 50);
+            p->misses = 0;
+            // A replugged mouse forgets the wheel mode and reporting: set it up again
+            if (id >= 0 && (id != p->id && !(id == 0 && p->id == 0))) p->kind = PS2_NONE;
+            else if (p->id == 0) ps2_send(p, 0xF4);
+        } else if (++p->misses >= 2) {
+            p->kind = PS2_NONE;
+            p->pkt_n = 0;
+        }
+        return;
+    }
+    if (!gpio_get_level(p->clk)) { p->due_ms = 0; return; }
+    if (!p->due_ms) { p->due_ms = (now + 700) | 1; return; }   // let the device finish its self-test
+    if ((int32_t)(now - p->due_ms) < 0) return;
+    p->due_ms = 0;
+    if (ps2_identify(p) == PS2_MOUSE) p->announce = 1;
 }
 
 typedef struct { uint8_t sc, hid; char lo, hi; } ps2_key_t;
@@ -188,7 +268,8 @@ static int ps2_decode_key(ps2_port_t *p, uint8_t b, ps2_event_t *e) {
     return 0;
 }
 
-// Non-blocking. Returns 1 and fills *e when a key press or mouse packet is ready.
+// Returns 1 and fills *e when a key press or mouse packet is ready.
+// Normally non-blocking; re-initialising a replugged mouse takes under a second.
 static int ps2_poll(ps2_event_t *e) {
     for (int i = 0; i < 2; i++) {
         ps2_port_t *p = &ps2_ports[i];
@@ -199,18 +280,36 @@ static int ps2_poll(ps2_event_t *e) {
                 if (ps2_decode_key(p, (uint8_t)b, e)) return 1;
                 continue;
             }
-            if (p->pkt_n == 0 && !(b & 0x08)) continue;      // resync on byte 0
+            if (p->pkt_n && p->rx_ms - p->pkt_ms > PS2_GAP_MS) p->pkt_n = 0;   // stale partial packet
+            uint8_t prev = p->last_byte;
+            p->last_byte = (uint8_t)b;
+            p->pkt_ms = p->rx_ms;
+            if (p->pkt_n == 0) {
+                if (prev == 0xAA && b == 0x00) {        // self-test report: the mouse was replugged
+                    if (ps2_setup_mouse(p)) p->announce = 1;
+                    continue;
+                }
+                if ((b & 0xC8) != 0x08) continue;       // bit 3 set, overflow bits clear
+            }
             p->pkt[p->pkt_n++] = (uint8_t)b;
             if (p->pkt_n < p->packet_len) continue;
             p->pkt_n = 0;
+            p->last_byte = 0;
             e->type = PS2_EV_MOUSE;
-            e->buttons = p->pkt[0] & 3;
+            e->buttons = p->pkt[0] & 7;
             e->dx = (int)p->pkt[1] - ((p->pkt[0] & 0x10) ? 256 : 0);
             e->dy = -((int)p->pkt[2] - ((p->pkt[0] & 0x20) ? 256 : 0));
             if (p->packet_len == 4) {
-                int z = (int8_t)p->pkt[3];
+                int z = p->id == 4 ? ((p->pkt[3] & 0x0F) ^ 8) - 8 : (int8_t)p->pkt[3];
                 e->wheel = z > 0 ? 1 : z < 0 ? -1 : 0;
             }
+            return 1;
+        }
+        ps2_service(p);
+        if (p->announce) {                              // tell the app: connected, nothing pressed
+            p->announce = 0;
+            memset(e, 0, sizeof(*e));
+            e->type = PS2_EV_MOUSE;
             return 1;
         }
     }

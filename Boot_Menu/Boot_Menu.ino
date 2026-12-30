@@ -1624,7 +1624,28 @@ static void editorMouse(uint8_t pressed, int wheel) {
   }
 }
 
-// Left click: select a card, click it again to boot. Page dots and "1/2" work too.
+// Card under the pointer on the current page, or -1
+static int tileAt() {
+  if (mouseY < 28 || mouseY >= 28 + PER_COL * 34 || (mouseY - 28) % 34 >= 30) return -1;
+  int col;
+  if (mouseX >= 4 && mouseX < 158) col = 0;
+  else if (mouseX >= 162 && mouseX < 316) col = 1;
+  else return -1;
+  int idx = pageOf(selected) * PER_PAGE + col * PER_COL + (mouseY - 28) / 34;
+  return (idx < numEntries && !entries[idx].empty) ? idx : -1;
+}
+
+// Pointer moved with no button held. selectIndex() redraws only when the selection changes.
+static void menuHover() {
+  if (mouseY >= 224) {                             // page dots
+    int dot = mouseX - (indicatorX() + 22);
+    if (dot >= 0 && dot / 9 < totalPages() && dot / 9 != pageOf(selected)) showPage(dot / 9);
+  } else {
+    selectIndex(tileAt());
+  }
+}
+
+// Left click boots the card under the pointer. Page dots and "1/2" work too.
 static void menuClick() {
   if (mouseY >= 224 && mouseX >= indicatorX() - 4) {
     int dot = mouseX - (indicatorX() + 22);       // dots are 9 px apart
@@ -1632,14 +1653,9 @@ static void menuClick() {
     else showPage((pageOf(selected) + 1) % totalPages());
     return;
   }
-  if (mouseY < 28 || mouseY >= 28 + PER_COL * 34 || (mouseY - 28) % 34 >= 30) return;
-  int col;
-  if (mouseX >= 4 && mouseX < 158) col = 0;
-  else if (mouseX >= 162 && mouseX < 316) col = 1;
-  else return;
-  int idx = pageOf(selected) * PER_PAGE + col * PER_COL + (mouseY - 28) / 34;
-  if (idx >= numEntries || entries[idx].empty) return;
-  if (idx != selected) { selectIndex(idx); return; }
+  int idx = tileAt();
+  if (idx < 0) return;
+  selectIndex(idx);
   manualWake = false;
   bootSlot(idx);
 }
@@ -1666,6 +1682,7 @@ static void handlePs2() {
     if (pressed & 0x04) openClockEditor();
     else if (pressed & 0x02) showPage((pageOf(selected) + 1) % totalPages());
     else if (pressed & 0x01) menuClick();
+    else if (!now && (e.dx || e.dy)) menuHover();
   }
 }
 

@@ -1,7 +1,7 @@
 // Boot_Menu/Boot_Menu.ino
+#include <SPI.h>
 #include <LovyanGFX.hpp>
 #include <BleGamepad.h>
-#include <SPI.h>
 #include <time.h>
 #include <sys/time.h>
 #include "nvs.h"

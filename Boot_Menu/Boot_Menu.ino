@@ -117,19 +117,41 @@ static void pushRegion(int x, int y) {
   lcd.clearClipRect();
 }
 
+// Save-under pointer. Every draw function calls beginDraw() first, so nothing is ever painted over
+// (or saved from) a canvas that still holds the pointer.
+static uint16_t curUnder[CUR_W * CUR_H];
+static int curX = 0, curY = 0;
+static bool curInCanvas = false;
+
+static void cursorRestore() {
+  if (!curInCanvas) return;
+  for (int j = 0; j < CUR_H; j++)
+    for (int i = 0; i < CUR_W; i++) canvas.drawPixel(curX + i, curY + j, curUnder[j * CUR_W + i]);
+  curInCanvas = false;
+}
+
+static void beginDraw() {
+  cursorRestore();
+  uiDirty = true;
+}
+
+// Call after every draw pass: the pointer is redrawn each time the screen changes or it moves
 static void present() {
   static int oldX = -1, oldY = -1;
-  static uint16_t under[CUR_W * CUR_H];
   if (ui != &canvas) return;
   bool show = mousePresent && appMode == 0;
   int x = show ? mouseX : -1, y = show ? mouseY : -1;
   if (!uiDirty && x == oldX && y == oldY) return;
 
+  cursorRestore();
   if (show) {
+    curX = x;
+    curY = y;
     for (int j = 0; j < CUR_H; j++)
-      for (int i = 0; i < CUR_W; i++) under[j * CUR_W + i] = canvas.readPixel(x + i, y + j);
+      for (int i = 0; i < CUR_W; i++) curUnder[j * CUR_W + i] = canvas.readPixel(x + i, y + j);
     canvas.fillTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_WHITE);
     canvas.drawTriangle(x, y, x, y + 10, x + 7, y + 7, TFT_BLACK);
+    curInCanvas = true;
   }
 
   lcd.startWrite();
@@ -141,10 +163,7 @@ static void present() {
   }
   lcd.endWrite();
 
-  if (show) {
-    for (int j = 0; j < CUR_H; j++)
-      for (int i = 0; i < CUR_W; i++) canvas.drawPixel(x + i, y + j, under[j * CUR_W + i]);
-  }
+  cursorRestore();
   oldX = x;
   oldY = y;
   uiDirty = false;
@@ -1146,7 +1165,7 @@ constexpr uint16_t C_BAD    = rgb(240, 80, 80);
 
 // Single-line text clipped to maxW pixels with a ".." tail. Uses the current font.
 static void drawFit(const char* text, int x, int y, int maxW, uint16_t fg, uint16_t bg) {
-  uiDirty = true;
+  beginDraw();
   char buf[64];
   snprintf(buf, sizeof(buf), "%s", text);
   size_t n = strlen(buf);
@@ -1168,6 +1187,7 @@ static void useCardFont()  { ui->setFont(&fonts::Font2); ui->setTextSize(1); ui-
 static int pageOf(int idx) { return idx / PER_PAGE; }
 
 void drawHeader() {
+  beginDraw();
   ui->fillRect(0, 0, 320, 25, C_BG);
   useCardFont();
   drawFit("ESP32-S3 BOOT MENU", 6, 4, 150, C_ACCENT, C_BG);
@@ -1190,6 +1210,7 @@ void drawHeader() {
 }
 
 void drawCard(int idx) {
+  beginDraw();
   if (idx < 0 || pageOf(idx) != pageOf(selected)) return;
   int slot = idx % PER_PAGE;
   int x = (slot < PER_COL) ? 4 : 162;
@@ -1226,6 +1247,7 @@ static void formatSize(uint64_t bytes, char* out, size_t len) {
 }
 
 static void drawStoreRow(StoreId id, int y) {
+  beginDraw();
   const char* name = (id == STORE_SD) ? "SD " : "USB";
   StoreInfo s = readStore(id);
   char line[64], a[12], b[12];
@@ -1274,6 +1296,7 @@ static int totalPages() { return (numEntries + 7) / 8; }
 static int indicatorX() { return 316 - (18 + 4 + 9 * totalPages()); }
 
 static void drawPageIndicator() {
+  beginDraw();
   int x = indicatorX();
   char pg[24];
   snprintf(pg, sizeof(pg), "%d/%d", pageOf(selected) + 1, totalPages());
@@ -1287,6 +1310,7 @@ static void drawPageIndicator() {
 
 // Footer: selected partition, input status, key hints
 void drawFooter() {
+  beginDraw();
   ui->fillRect(0, 204, 320, 36, C_BG);
   ui->drawFastHLine(4, 204, 312, C_BORDER);
   useSmallFont();
@@ -1308,6 +1332,7 @@ void drawFooter() {
 }
 
 void drawMenuScreen() {
+  beginDraw();
   screenSleeping = false;
   editingClock = false;
   storagePaused = false;
@@ -1332,6 +1357,7 @@ static int daysInMonth(int y, int m) {
 }
 
 static void drawBox(int x, int y, int w, const char* text, bool sel) {
+  beginDraw();
   uint16_t bg = sel ? C_ACCENT : C_BG;
   ui->fillRoundRect(x, y, w, 24, 4, bg);
   ui->drawRoundRect(x, y, w, 24, 4, sel ? C_ACCENT : C_BORDER);
@@ -1352,6 +1378,7 @@ static void drawEditorFields() {
 }
 
 void openClockEditor() {
+  beginDraw();
   time_t now = time(NULL);
   struct tm t;
   localtime_r(&now, &t);
@@ -1407,7 +1434,7 @@ static void editorNav(NavCmd c) {
 }
 
 void drawBleScreen(bool keepAwake) {
-  uiDirty = true;
+  beginDraw();
   screenSleeping = false;
   useSmallFont();
   bleWakeTimer = millis();
@@ -1580,13 +1607,6 @@ void handleKey(uint8_t k) {
   }
 }
 
-// ps2.h reports left/right only; the middle button is still in the packet just decoded
-static uint8_t ps2Middle() {
-  for (int i = 0; i < 2; i++)
-    if (ps2_ports[i].kind == PS2_MOUSE && (ps2_ports[i].pkt[0] & 0x04)) return 0x04;
-  return 0;
-}
-
 static void editorMouse(uint8_t pressed, int wheel) {
   if (wheel && edField < 5) editorNav(wheel < 0 ? NAV_UP : NAV_DOWN);
   if (!editingClock) return;
@@ -1630,7 +1650,7 @@ static void handlePs2() {
   ps2_event_t e;
   while (ps2_poll(&e)) {
     if (e.type == PS2_EV_KEY) { handleKey(e.hid); continue; }
-    uint8_t now = e.buttons | ps2Middle();
+    uint8_t now = e.buttons;                      // already debounced, includes middle
     uint8_t pressed = now & ~buttons;             // edge triggered
     buttons = now;
     mousePresent = true;
@@ -1649,29 +1669,10 @@ static void handlePs2() {
   }
 }
 
-// Hot-plug, one port per second and only while both lines are quiet.
+// Probing lives in ps2.h (only after 2 s of silence).
 // GPIO 5/6 is shared with the Sega pad, so that port is re-probed only if PS/2 was there at boot.
 static void ps2Hotplug() {
-  static uint32_t lastProbe = 0;
-  static uint8_t port = 0, misses[2] = { 0, 0 };
-  if (millis() - lastProbe < 1000) return;
-  int64_t us = esp_timer_get_time();
-  if (us - ps2_ports[0].last_us < 1000000 || us - ps2_ports[1].last_us < 1000000) return;
-  lastProbe = millis();
-  port ^= 1;
-  if (port == 1 && !ps2PortB) return;
-
-  ps2_port_t* p = &ps2_ports[port];
-  if (p->kind == PS2_NONE) {
-    ps2_init_port(port, port ? 5 : 1, port ? 6 : 2);
-  } else if (ps2_send(p, 0xF4)) {                 // "enable" is ACKed by keyboards and mice
-    misses[port] = 0;
-    p->pkt_n = 0;
-  } else if (++misses[port] >= 2) {
-    misses[port] = 0;
-    ps2_release(p);
-  }
-  mousePresent = ps2Mouse();
+  if (ps2_hotplug(ps2PortB ? 3 : 1)) mousePresent = ps2Mouse();
 }
 
 static void handlePadMenu() {
@@ -1759,6 +1760,7 @@ void loop() {
     if (currentPad != lastPadType || bleNow != lastBleConn) {
       manualWake = false;
       drawBleScreen(false);
+      present();
     }
 
     if (currentPad == 0) {
@@ -1770,6 +1772,7 @@ void loop() {
       if (screenSleeping) {
         manualWake = true;
         drawBleScreen(true);
+        present();
       } else {
         manualWake = false;
         screenSleeping = true;

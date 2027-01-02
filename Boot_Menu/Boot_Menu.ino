@@ -1037,7 +1037,7 @@ static const KnownApp KNOWN_APPS[] = {
   { "launcher",       "Retro-Go" },
   { "usb-hid",        "USB HID + Pad" },
   { "mediabox",       "MediaBox" },
-  { "xiaozhi-gemini", "Xiaozhi Gemini" },
+  { "xiaozhi-gemini", "Athar AI" },
   { "ps2-ble",        "PS2 BLE HID" },
   { "aviplayer",      "AVI Player" },
   { "browser",        "Browser" },

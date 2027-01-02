@@ -33,7 +33,6 @@ typedef bool (*SectorReader)(uint32_t lba, uint8_t* out512);
 struct BootEntry {
   char title[24];
   const esp_partition_t* part;   // NULL = built-in BLE pad
-  bool empty;                    // unused slot that keeps Browser on page 2
 };
 
 // =====================================================================
@@ -1021,95 +1020,64 @@ bool screenSleeping = false;
 bool manualWake = false;
 unsigned long bleWakeTimer = 0;
 
-constexpr int MAX_ENTRIES = 16;   // ESP32 allows at most 16 OTA app slots
+constexpr int MAX_ENTRIES = 24;   // built-in pad + up to 16 OTA slots, factory and test
 constexpr int PER_PAGE = 8;
 constexpr int PER_COL = 4;
 
 BootEntry entries[MAX_ENTRIES];
 int numEntries = 0;
-int selected = 0;
+int selected = 0;                 // -1 while an empty page is shown
+int curPage = 0;
 bool editingClock = false;
 
-// Friendly names for partitions by label. Order here = order in the menu.
+// Friendly names by partition label. Menu order is the partition-table order;
+// a label that is not listed here is shown as it is.
 struct KnownApp { const char* label; const char* title; };
 static const KnownApp KNOWN_APPS[] = {
+  { "launcher",       "Retro-Go" },
   { "usb-hid",        "USB HID + Pad" },
   { "mediabox",       "MediaBox" },
   { "xiaozhi-gemini", "Xiaozhi Gemini" },
   { "ps2-ble",        "PS2 BLE HID" },
-  { "snes9x",         "SNES9x" },
   { "aviplayer",      "AVI Player" },
+  { "browser",        "Browser" },
 };
-// Retro-Go partitions: reached through the "launcher" entry, never listed on their own
-static const char* HIDDEN_LABELS[] = { "launcher", "retro-core", "prboom-go", "gwenesis", "fmsx" };
-
-static bool partHasImage(const esp_partition_t* p) {
-  uint8_t magic = 0;
-  return esp_partition_read(p, 0, &magic, 1) == ESP_OK && magic == 0xE9;
-}
+// Never listed: this menu itself, and the Retro-Go cores reached through "launcher"
+static const char* HIDDEN_LABELS[] = { "boot-menu", "retro-core", "prboom-go", "gwenesis", "fmsx" };
 
 static bool labelIn(const char* label, const char* const* list, int n) {
   for (int i = 0; i < n; i++) if (strcmp(label, list[i]) == 0) return true;
   return false;
 }
 
+static const char* titleFor(const char* label) {
+  for (const KnownApp& app : KNOWN_APPS)
+    if (strcmp(label, app.label) == 0) return app.title;
+  return label;
+}
+
 static void addEntry(const char* title, const esp_partition_t* p) {
   if (numEntries >= MAX_ENTRIES) return;
   snprintf(entries[numEntries].title, sizeof(entries[numEntries].title), "%s", title);
   entries[numEntries].part = p;
-  entries[numEntries].empty = false;
   numEntries++;
 }
 
+// The built-in pad first, then every app partition of the live table, in table order
 void scanPartitions() {
   numEntries = 0;
   addEntry("PS1/Sega BLE Pad", NULL);
 
-  const esp_partition_t* rg = esp_partition_find_first(
-      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "launcher");
-  if (rg != NULL) addEntry("Retro-Go Console", rg);
-
   const esp_partition_t* running = esp_ota_get_running_partition();
-  const size_t nKnown = sizeof(KNOWN_APPS) / sizeof(KNOWN_APPS[0]);
-
-  // Named apps first, in a fixed order
-  for (size_t k = 0; k < nKnown; k++) {
-    const esp_partition_t* p = esp_partition_find_first(
-        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, KNOWN_APPS[k].label);
-    if (p == NULL || p == running || !partHasImage(p)) continue;
-    addEntry(KNOWN_APPS[k].title, p);
-  }
-
-  // Anything else that holds a valid image (future apps), shown by label
   esp_partition_iterator_t it = esp_partition_find(
       ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
   while (it != NULL) {
     const esp_partition_t* p = esp_partition_get(it);
-    bool known = false;
-    for (size_t k = 0; k < nKnown; k++)
-      if (strcmp(p->label, KNOWN_APPS[k].label) == 0) known = true;
     bool hidden = labelIn(p->label, HIDDEN_LABELS, sizeof(HIDDEN_LABELS) / sizeof(HIDDEN_LABELS[0]));
-    if (!known && !hidden && strcmp(p->label, "browser") != 0 && p != running && partHasImage(p)) addEntry(p->label, p);
+    if (!hidden && p != running) addEntry(titleFor(p->label), p);
     it = esp_partition_next(it);
   }
-  esp_partition_iterator_release(it);
-
-  // Browser is always the first card of page 2
-  const esp_partition_t* br = esp_partition_find_first(
-      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "browser");
-  if (br != NULL && br != running && partHasImage(br)) {
-    while (numEntries < PER_PAGE) {             // blank filler if page 1 is not full
-      entries[numEntries] = BootEntry{};
-      entries[numEntries++].empty = true;
-    }
-    if (numEntries < MAX_ENTRIES) {
-      memmove(&entries[PER_PAGE + 1], &entries[PER_PAGE], (numEntries - PER_PAGE) * sizeof(BootEntry));
-      snprintf(entries[PER_PAGE].title, sizeof(entries[PER_PAGE].title), "Browser");
-      entries[PER_PAGE].part = br;
-      entries[PER_PAGE].empty = false;
-      numEntries++;
-    }
-  }
+  esp_partition_iterator_release(it);        // safe with NULL
 }
 
 // =====================================================================
@@ -1186,18 +1154,19 @@ static void useCardFont()  { ui->setFont(&fonts::Font2); ui->setTextSize(1); ui-
 
 static int pageOf(int idx) { return idx / PER_PAGE; }
 
+// At least two pages, so page 2 stays in the pager while it is still empty
+static int totalPages() { return max(2, (numEntries + PER_PAGE - 1) / PER_PAGE); }
+
 void drawHeader() {
   beginDraw();
   ui->fillRect(0, 0, 320, 25, C_BG);
   useCardFont();
   drawFit("ESP32-S3 BOOT MENU", 6, 4, 150, C_ACCENT, C_BG);
 
-  if (numEntries > PER_PAGE) {
-    char pg[24];
-    snprintf(pg, sizeof(pg), "%d/%d", pageOf(selected) + 1, pageOf(numEntries - 1) + 1);
-    useSmallFont();
-    drawFit(pg, 162, 8, 30, C_DIM, C_BG);
-  }
+  char pg[24];
+  snprintf(pg, sizeof(pg), "%d/%d", curPage + 1, totalPages());
+  useSmallFont();
+  drawFit(pg, 162, 8, 30, C_DIM, C_BG);
 
   time_t now = time(NULL);
   struct tm tmv;
@@ -1211,7 +1180,7 @@ void drawHeader() {
 
 void drawCard(int idx) {
   beginDraw();
-  if (idx < 0 || pageOf(idx) != pageOf(selected)) return;
+  if (idx < 0 || pageOf(idx) != curPage) return;
   int slot = idx % PER_PAGE;
   int x = (slot < PER_COL) ? 4 : 162;
   int y = 28 + (slot % PER_COL) * 34;
@@ -1219,7 +1188,7 @@ void drawCard(int idx) {
 
   ui->setClipRect(x, y, w, h);
   ui->fillRect(x, y, w, h, C_BG);
-  if (idx < numEntries && !entries[idx].empty) {
+  if (idx < numEntries) {
     bool sel = (idx == selected);
     uint16_t bg = sel ? C_SEL : C_CARD;
     ui->fillRoundRect(x, y, w, h, 6, bg);
@@ -1237,7 +1206,7 @@ void drawCard(int idx) {
 }
 
 void drawGrid() {
-  int first = pageOf(selected) * PER_PAGE;
+  int first = curPage * PER_PAGE;
   for (int i = first; i < first + PER_PAGE; i++) drawCard(i);
 }
 
@@ -1292,18 +1261,17 @@ static bool ps2Mouse()    { return ps2_ports[0].kind == PS2_MOUSE || ps2_ports[1
 static int  inputState()  { return (kbConnected ? 1 : 0) | (ps2Keyboard() ? 2 : 0) | (ps2Mouse() ? 4 : 0); }
 
 // Page indicator, bottom right: "1/2" followed by one dot per page
-static int totalPages() { return (numEntries + 7) / 8; }
 static int indicatorX() { return 316 - (18 + 4 + 9 * totalPages()); }
 
 static void drawPageIndicator() {
   beginDraw();
   int x = indicatorX();
   char pg[24];
-  snprintf(pg, sizeof(pg), "%d/%d", pageOf(selected) + 1, totalPages());
+  snprintf(pg, sizeof(pg), "%d/%d", curPage + 1, totalPages());
   drawFit(pg, x, 230, 18, C_TEXT, C_BG);
   for (int i = 0; i < totalPages(); i++) {
     int cx = x + 26 + i * 9;
-    if (i == pageOf(selected)) ui->fillCircle(cx, 233, 3, C_ACCENT);
+    if (i == curPage) ui->fillCircle(cx, 233, 3, C_ACCENT);
     else ui->drawCircle(cx, 233, 3, C_DIM);
   }
 }
@@ -1316,8 +1284,9 @@ void drawFooter() {
   useSmallFont();
 
   char line[64];
-  const esp_partition_t* p = entries[selected].part;
-  if (p) snprintf(line, sizeof(line), "%s @ 0x%06lX  %luK", p->label,
+  const esp_partition_t* p = (selected >= 0) ? entries[selected].part : NULL;
+  if (selected < 0) snprintf(line, sizeof(line), "empty page - no apps here yet");
+  else if (p) snprintf(line, sizeof(line), "%s @ 0x%06lX  %luK", p->label,
                   (unsigned long)p->address, (unsigned long)(p->size / 1024));
   else snprintf(line, sizeof(line), "built-in Bluetooth gamepad mode");
   drawFit(line, 5, 208, 310, C_ACCENT, C_BG);
@@ -1496,7 +1465,7 @@ void enterBleMode() {
 }
 
 void bootSlot(int idx) {
-  if (idx < 0 || idx >= numEntries || entries[idx].empty) return;
+  if (idx < 0 || idx >= numEntries) return;
 
   if (entries[idx].part == NULL) {
     enterBleMode();
@@ -1527,10 +1496,11 @@ void bootSlot(int idx) {
 }
 
 static void selectIndex(int idx) {
-  if (idx == selected || idx < 0 || idx >= numEntries || entries[idx].empty) return;
+  if (idx == selected || idx < 0 || idx >= numEntries) return;
   int old = selected;
   selected = idx;
-  if (pageOf(old) != pageOf(selected)) {
+  if (pageOf(selected) != curPage) {
+    curPage = pageOf(selected);
     drawHeader();
     drawGrid();
   } else {
@@ -1540,15 +1510,22 @@ static void selectIndex(int idx) {
   drawFooter();
 }
 
+static void showPage(int page);
+
 // Shared by gamepad, analog stick and keyboard
 void handleNav(NavCmd c) {
   if (editingClock) { editorNav(c); return; }
 
-  int first = pageOf(selected) * PER_PAGE;
+  if (selected < 0) {                               // empty page: nothing to move over or boot
+    if (c == NAV_LEFT) selectIndex(min(curPage * PER_PAGE - PER_COL, numEntries - 1));
+    else if (c == NAV_CLOCK) openClockEditor();
+    return;
+  }
+
+  int first = curPage * PER_PAGE;
   int slot = selected - first;
   int colStart = first + (slot / PER_COL) * PER_COL;
   int colCount = min(PER_COL, numEntries - colStart);
-  while (colCount > 1 && entries[colStart + colCount - 1].empty) colCount--;
   int row = selected - colStart;
 
   switch (c) {
@@ -1558,19 +1535,15 @@ void handleNav(NavCmd c) {
       int t = selected + PER_COL;
       if (slot < PER_COL) {                         // left -> right column
         int to = min(t, numEntries - 1);
-        while (to > first + PER_COL && entries[to].empty) to--;
         if (to >= first + PER_COL) selectIndex(to);
       } else if (first + PER_PAGE < numEntries) {   // next page
         selectIndex(min(t, numEntries - 1));
+      } else {
+        showPage(curPage + 1);                      // next page is empty
       }
       break;
     }
-    case NAV_LEFT: {
-      int to = selected - PER_COL;
-      while (to > 0 && entries[to].empty) to--;
-      selectIndex(to);
-      break;
-    }   // ignored at the first column
+    case NAV_LEFT: selectIndex(selected - PER_COL); break;   // ignored at the first column
     case NAV_OK:    manualWake = false; bootSlot(selected); break;
     case NAV_CLOCK: openClockEditor(); break;
     default: break;
@@ -1578,8 +1551,12 @@ void handleNav(NavCmd c) {
 }
 
 static void showPage(int page) {
-  if (page < 0 || page >= totalPages()) return;
-  selectIndex(page * PER_PAGE);
+  if (page < 0 || page >= totalPages() || page == curPage) return;
+  curPage = page;
+  selected = (page * PER_PAGE < numEntries) ? page * PER_PAGE : -1;
+  drawHeader();
+  drawGrid();
+  drawFooter();
 }
 
 // USB or PS/2 keyboard (HID usage codes): PgUp/PgDn pages, arrows/WASD move, Enter/Space boot, 1-8 jump+boot, T clock, Esc back
@@ -1594,11 +1571,11 @@ void handleKey(uint8_t k) {
   else if (k == 0x4F || k == 0x07) handleNav(NAV_RIGHT);
   else if (k == 0x28 || k == 0x58 || k == 0x2C) handleNav(NAV_OK);
   else if (k == 0x29) handleNav(NAV_BACK);
-  else if (k == 0x4B && !editingClock) showPage(pageOf(selected) - 1);   // PgUp
-  else if (k == 0x4E && !editingClock) showPage(pageOf(selected) + 1);   // PgDn
+  else if (k == 0x4B && !editingClock) showPage(curPage - 1);   // PgUp
+  else if (k == 0x4E && !editingClock) showPage(curPage + 1);   // PgDn
   else if (k == 0x17) { if (!editingClock) handleNav(NAV_CLOCK); }
   else if (k >= 0x1E && k <= 0x25 && !editingClock) {          // 1..8 on the current page
-    int idx = pageOf(selected) * PER_PAGE + (k - 0x1E);
+    int idx = curPage * PER_PAGE + (k - 0x1E);
     if (idx < numEntries) {
       selectIndex(idx);
       manualWake = false;
@@ -1631,15 +1608,15 @@ static int tileAt() {
   if (mouseX >= 4 && mouseX < 158) col = 0;
   else if (mouseX >= 162 && mouseX < 316) col = 1;
   else return -1;
-  int idx = pageOf(selected) * PER_PAGE + col * PER_COL + (mouseY - 28) / 34;
-  return (idx < numEntries && !entries[idx].empty) ? idx : -1;
+  int idx = curPage * PER_PAGE + col * PER_COL + (mouseY - 28) / 34;
+  return (idx < numEntries) ? idx : -1;
 }
 
 // Pointer moved with no button held. selectIndex() redraws only when the selection changes.
 static void menuHover() {
   if (mouseY >= 224) {                             // page dots
     int dot = mouseX - (indicatorX() + 22);
-    if (dot >= 0 && dot / 9 < totalPages() && dot / 9 != pageOf(selected)) showPage(dot / 9);
+    if (dot >= 0 && dot / 9 < totalPages()) showPage(dot / 9);
   } else {
     selectIndex(tileAt());
   }
@@ -1650,7 +1627,7 @@ static void menuClick() {
   if (mouseY >= 224 && mouseX >= indicatorX() - 4) {
     int dot = mouseX - (indicatorX() + 22);       // dots are 9 px apart
     if (dot >= 0 && dot / 9 < totalPages()) showPage(dot / 9);
-    else showPage((pageOf(selected) + 1) % totalPages());
+    else showPage((curPage + 1) % totalPages());
     return;
   }
   int idx = tileAt();
@@ -1676,11 +1653,11 @@ static void handlePs2() {
     if (editingClock) { editorMouse(pressed, e.wheel); continue; }
     if (e.wheel && millis() - lastWheel >= 200) {
       lastWheel = millis();
-      showPage(pageOf(selected) + e.wheel);
+      showPage(curPage + e.wheel);
     }
     if (ui != &canvas) continue;                  // no pointer without PSRAM
     if (pressed & 0x04) openClockEditor();
-    else if (pressed & 0x02) showPage((pageOf(selected) + 1) % totalPages());
+    else if (pressed & 0x02) showPage((curPage + 1) % totalPages());
     else if (pressed & 0x01) menuClick();
     else if (!now && (e.dx || e.dy)) menuHover();
   }
